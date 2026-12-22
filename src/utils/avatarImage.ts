@@ -1,4 +1,4 @@
-export const AVATAR_SIZE = 256;
+export const AVATAR_SIZE = 512;
 export const AVATAR_JPEG_QUALITY = 0.85;
 
 const IMAGE_EXTENSION_RE = /\.(jpe?g|png|webp|gif|bmp|avif)$/i;
@@ -123,7 +123,7 @@ export function loadAvatarImageFile(file: File): Promise<LoadedAvatarImage> {
 }
 
 /**
- * Renders the exact visible crop region onto a 256x256 white-backed HTML5 Canvas
+ * Renders the exact visible crop region onto a 512x512 white-backed HTML5 Canvas
  * and exports a compressed JPEG data URL (quality 0.85).
  */
 export function cropAvatarToDataUrl(
@@ -188,7 +188,7 @@ export function cropAvatarToDataUrl(
 
 /**
  * Validates an uploaded image file, center-crops it to a square,
- * resizes to 256x256 via HTML5 Canvas, and returns a compressed JPEG data URL.
+ * resizes to 512x512 via HTML5 Canvas, and returns a compressed JPEG data URL.
  */
 export async function processAvatarFile(file: File): Promise<string> {
   const loaded = await loadAvatarImageFile(file);

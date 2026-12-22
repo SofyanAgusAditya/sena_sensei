@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AlertCircle,
   ArrowUpCircle,
@@ -22,6 +22,7 @@ import {
   Vibrate,
   Volume2,
   WifiOff,
+  X,
   Zap,
 } from 'lucide-react';
 import { APP_NAME, APP_VERSION } from '../constants/appVersion';
@@ -110,9 +111,11 @@ export function ProfileView({
     typeof navigator.share === 'function' &&
     typeof navigator.canShare === 'function' &&
     typeof File !== 'undefined';
+  const avatarPreviewTitleId = useId();
   const [editingName, setEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(progress.userName);
   const [isProcessingAvatar, setIsProcessingAvatar] = useState(false);
+  const [showAvatarPreview, setShowAvatarPreview] = useState(false);
   const [pendingAvatar, setPendingAvatar] = useState<LoadedAvatarImage | null>(
     null,
   );
@@ -136,6 +139,8 @@ export function ProfileView({
   const totalSessionsDone =
     progress.completedChoukaiIds.length + progress.completedDokkaiIds.length;
   const newCardsToday = getNewCardsIntroducedToday(progress);
+  const isAvatarPreviewOpen =
+    showAvatarPreview && Boolean(progress.avatarDataUrl);
 
   const initials =
     progress.userName
@@ -153,6 +158,24 @@ export function ProfileView({
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!isAvatarPreviewOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowAvatarPreview(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isAvatarPreviewOpen]);
 
   useEffect(() => {
     if (!scrollToBackup) return;
@@ -196,6 +219,7 @@ export function ProfileView({
         URL.revokeObjectURL(pendingAvatarRef.current.objectUrl);
       }
       pendingAvatarRef.current = loaded;
+      setShowAvatarPreview(false);
       setPendingAvatar(loaded);
     } catch (err) {
       resetAvatarInput();
@@ -300,23 +324,43 @@ export function ProfileView({
       <section className="bg-white dark:bg-slate-800/90 border border-[#E2E8F0] dark:border-slate-700/80 rounded-2xl p-4 flex items-center gap-4 shadow-2xs">
         <div className="relative shrink-0">
           {progress.avatarDataUrl ? (
-            <img
-              src={progress.avatarDataUrl}
-              alt={`Foto profil ${progress.userName}`}
-              className="w-16 h-16 rounded-2xl object-cover shadow-xs ring-2 ring-[#00BFA6]/25 bg-white"
-            />
+            <button
+              type="button"
+              onClick={() => setShowAvatarPreview(true)}
+              aria-label={`Lihat foto profil ${progress.userName}`}
+              title="Lihat foto profil"
+              className="block rounded-2xl cursor-pointer hover:brightness-95 active:scale-95 transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00BFA6] focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-800"
+            >
+              <img
+                src={progress.avatarDataUrl}
+                alt={`Foto profil ${progress.userName}`}
+                className="w-16 h-16 rounded-2xl object-cover shadow-xs ring-2 ring-[#00BFA6]/25 bg-white"
+              />
+            </button>
           ) : (
-            <div className="w-16 h-16 rounded-2xl bg-linear-to-br from-[#00BFA6] to-[#00897B] text-white font-extrabold text-lg flex items-center justify-center shadow-xs">
-              {initials}
-            </div>
+            <button
+              type="button"
+              disabled={isProcessingAvatar}
+              onClick={() => avatarInputRef.current?.click()}
+              aria-label="Pilih foto profil"
+              title="Pilih foto profil"
+              className="block rounded-2xl cursor-pointer hover:brightness-95 active:scale-95 transition-all disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00BFA6] focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-800"
+            >
+              <div className="w-16 h-16 rounded-2xl bg-linear-to-br from-[#00BFA6] to-[#00897B] text-white font-extrabold text-lg flex items-center justify-center shadow-xs">
+                {initials}
+              </div>
+            </button>
           )}
           <button
             type="button"
             disabled={isProcessingAvatar}
-            onClick={() => avatarInputRef.current?.click()}
+            onClick={(e) => {
+              e.stopPropagation();
+              avatarInputRef.current?.click();
+            }}
             aria-label="Ubah foto profil"
             title="Ubah foto profil"
-            className="absolute -bottom-1.5 -right-1.5 w-7 h-7 rounded-full bg-white dark:bg-slate-900 border border-[#E2E8F0] dark:border-slate-700 text-[#00897B] dark:text-[#00BFA6] shadow-sm flex items-center justify-center hover:scale-105 active:scale-95 transition-transform disabled:opacity-50"
+            className="absolute -bottom-1.5 -right-1.5 z-10 w-7 h-7 rounded-full bg-white dark:bg-slate-900 border border-[#E2E8F0] dark:border-slate-700 text-[#00897B] dark:text-[#00BFA6] shadow-sm flex items-center justify-center hover:scale-105 active:scale-95 transition-transform disabled:opacity-50"
           >
             <Camera className="w-3.5 h-3.5" />
           </button>
@@ -393,6 +437,7 @@ export function ProfileView({
                 type="button"
                 disabled={isProcessingAvatar}
                 onClick={() => {
+                  setShowAvatarPreview(false);
                   onSetAvatarDataUrl(undefined);
                   setAvatarFeedback({
                     type: 'success',
@@ -1069,6 +1114,73 @@ export function ProfileView({
           </div>
         </div>
       </section>
+
+      {isAvatarPreviewOpen && progress.avatarDataUrl && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={avatarPreviewTitleId}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setShowAvatarPreview(false);
+            }
+          }}
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex flex-col items-center justify-center gap-4 p-5 sm:p-8"
+        >
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowAvatarPreview(false);
+            }}
+            aria-label="Tutup pratinjau foto profil"
+            title="Tutup"
+            className="absolute top-[max(1rem,env(safe-area-inset-top))] right-[max(1rem,env(safe-area-inset-right))] sm:top-6 sm:right-6 w-11 h-11 rounded-full bg-white/15 hover:bg-white/25 text-white border border-white/20 backdrop-blur-xs flex items-center justify-center active:scale-95 transition-all cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-[min(85vw,65dvh,26rem)] aspect-square rounded-3xl shadow-2xl overflow-hidden bg-white ring-2 ring-white/20"
+          >
+            <img
+              src={progress.avatarDataUrl}
+              alt={`Foto profil ${progress.userName}`}
+              className="w-full h-full object-cover select-none"
+            />
+          </div>
+
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="text-center space-y-0.5 max-w-[min(85vw,26rem)] px-2"
+          >
+            <h2
+              id={avatarPreviewTitleId}
+              className="text-lg font-extrabold text-white tracking-tight truncate"
+            >
+              {progress.userName}
+            </h2>
+            <p className="text-xs font-semibold text-teal-300/90">
+              {getRankTitle(progress.xp)}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={isProcessingAvatar}
+            onClick={(e) => {
+              e.stopPropagation();
+              setShowAvatarPreview(false);
+              avatarInputRef.current?.click();
+            }}
+            className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-linear-to-r from-[#00BFA6] to-[#00897B] text-white text-xs font-bold shadow-lg hover:brightness-110 active:scale-95 transition-all cursor-pointer disabled:opacity-50"
+          >
+            <Camera className="w-4 h-4" />
+            <span>{isProcessingAvatar ? 'Memproses...' : 'Ubah Foto'}</span>
+          </button>
+        </div>
+      )}
 
       {pendingAvatar && (
         <AvatarCropModal
