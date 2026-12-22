@@ -41,7 +41,9 @@ import {
   isTypingAnswerCorrect,
   type KanaTarget,
 } from '../utils/romajiToKana';
+import { useQuizArrowNavigation } from '../hooks/useQuizArrowNavigation';
 import { stopSpeech } from '../utils/speech';
+import { QuizFooter, QuizReviewBadge } from './QuizNavControls';
 import { SenaMascot, getQuizScoreMascot } from './SenaMascot';
 import { SpeakButton } from './SpeakButton';
 
@@ -60,6 +62,9 @@ type FormSelectionMode = 'chapter' | 'manual';
 
 interface ConjugationAnswerRecord {
   question: ConjugationQuizQuestion;
+  selectedOptionId: string | null;
+  typedInput: string;
+  kanaTarget: KanaTarget;
   chosenLabel: string;
   isCorrect: boolean;
   earnedXp: number;
@@ -103,20 +108,45 @@ export function ConjugationQuizView({
   // Playing state
   const [questions, setQuestions] = useState<ConjugationQuizQuestion[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [highestIndex, setHighestIndex] = useState(0);
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
   const [typedInput, setTypedInput] = useState('');
   const [kanaTarget, setKanaTarget] = useState<KanaTarget>('hiragana');
-  const [checked, setChecked] = useState(false);
   const [showHint, setShowHint] = useState(false);
   const [combo, setCombo] = useState(0);
   const [bestCombo, setBestCombo] = useState(0);
   const [sessionXp, setSessionXp] = useState(0);
-  const [records, setRecords] = useState<ConjugationAnswerRecord[]>([]);
+  const [recordsByIndex, setRecordsByIndex] = useState<
+    Record<number, ConjugationAnswerRecord>
+  >({});
   const [statsMap, setStatsMap] = useState<ConjugationStatsMap>(() =>
     loadConjugationStats(),
   );
 
   const isComposingRef = useRef(false);
+
+  const currentQuestion = questions[currentIndex];
+  const currentRecord = recordsByIndex[currentIndex];
+  const isChecked = Boolean(currentRecord);
+  const isReviewing = currentIndex < highestIndex && isChecked;
+  const displayedOptionId = currentRecord
+    ? currentRecord.selectedOptionId
+    : selectedOptionId;
+  const displayedTypedInput = currentRecord
+    ? currentRecord.typedInput
+    : typedInput;
+  const displayedKanaTarget = currentRecord
+    ? currentRecord.kanaTarget
+    : kanaTarget;
+  const displayedShowHint = isReviewing ? false : showHint;
+
+  const orderedRecords = useMemo(
+    () =>
+      questions
+        .map((_, idx) => recordsByIndex[idx])
+        .filter((r): r is ConjugationAnswerRecord => Boolean(r)),
+    [questions, recordsByIndex],
+  );
 
   useEffect(() => {
     onPhaseChange(phase);
@@ -167,10 +197,31 @@ export function ConjugationQuizView({
   const resetQuestionInputs = () => {
     setSelectedOptionId(null);
     setTypedInput('');
-    setChecked(false);
     setShowHint(false);
     isComposingRef.current = false;
   };
+
+  const navigateToQuestion = (targetIndex: number) => {
+    if (
+      targetIndex < 0 ||
+      targetIndex > highestIndex ||
+      targetIndex === currentIndex
+    ) {
+      return;
+    }
+    stopSpeech();
+    isComposingRef.current = false;
+    setCurrentIndex(targetIndex);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  useQuizArrowNavigation({
+    enabled: phase === 'playing',
+    canGoPrev: currentIndex > 0,
+    canGoNext: currentIndex < highestIndex,
+    onPrev: () => navigateToQuestion(currentIndex - 1),
+    onNext: () => navigateToQuestion(currentIndex + 1),
+  });
 
   const startSession = (customQuestions?: ConjugationQuizQuestion[]) => {
     const generated =
@@ -187,18 +238,17 @@ export function ConjugationQuizView({
     stopSpeech();
     setQuestions(generated);
     setCurrentIndex(0);
+    setHighestIndex(0);
     resetQuestionInputs();
     setCombo(0);
     setBestCombo(0);
     setSessionXp(0);
-    setRecords([]);
+    setRecordsByIndex({});
     setPhase('playing');
   };
 
-  const currentQuestion = questions[currentIndex];
-
   const handleTypedInputChange = (rawValue: string) => {
-    if (checked) return;
+    if (isChecked) return;
     if (isComposingRef.current) {
       setTypedInput(rawValue);
       return;
@@ -207,6 +257,7 @@ export function ConjugationQuizView({
   };
 
   const handleSwitchKanaTarget = (nextTarget: KanaTarget) => {
+    if (isChecked) return;
     setKanaTarget(nextTarget);
     setTypedInput((prev) => convertRomajiToKana(prev, nextTarget));
   };
@@ -219,11 +270,17 @@ export function ConjugationQuizView({
   const handleCheckOrNext = () => {
     if (!currentQuestion) return;
 
-    if (!checked) {
-      if (!canCheck) return;
+    if (isReviewing) {
+      navigateToQuestion(highestIndex);
+      return;
+    }
+
+    if (!isChecked) {
+      if (recordsByIndex[currentIndex] || !canCheck) return;
 
       let isCorrect = false;
       let chosenLabel = '';
+      let flushedTypedInput = typedInput;
 
       if (practiceType === 'choice') {
         const chosenOpt = currentQuestion.options.find(
@@ -238,6 +295,7 @@ export function ConjugationQuizView({
           convertRomajiToKana(typedInput, kanaTarget, {
             flushFinalN: true,
           }).trim() || typedInput.trim();
+        flushedTypedInput = displayAnswer;
         setTypedInput(displayAnswer);
         const politeVariant = getPoliteConjugationVariant(
           currentQuestion.answer,
@@ -260,16 +318,18 @@ export function ConjugationQuizView({
       setCombo(nextCombo);
       setBestCombo((prev) => Math.max(prev, nextCombo));
       setSessionXp((prev) => prev + earnedXp);
-      setChecked(true);
-      setRecords((prev) => [
+      setRecordsByIndex((prev) => ({
         ...prev,
-        {
+        [currentIndex]: {
           question: currentQuestion,
+          selectedOptionId,
+          typedInput: flushedTypedInput,
+          kanaTarget,
           chosenLabel,
           isCorrect,
           earnedXp,
         },
-      ]);
+      }));
 
       setStatsMap((prev) => {
         const next = recordConjugationStat(
@@ -287,8 +347,11 @@ export function ConjugationQuizView({
 
     stopSpeech();
     if (currentIndex + 1 < questions.length) {
-      setCurrentIndex((i) => i + 1);
+      const nextIndex = currentIndex + 1;
+      setCurrentIndex(nextIndex);
+      setHighestIndex((prev) => Math.max(prev, nextIndex));
       resetQuestionInputs();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } else {
       setPhase('summary');
     }
@@ -615,10 +678,10 @@ export function ConjugationQuizView({
   // PLAYING PHASE
   // =========================================================================
   if (phase === 'playing' && currentQuestion) {
+    const answeredCount = Object.keys(recordsByIndex).length;
     const progressPercent = Math.round(
-      ((currentIndex + (checked ? 1 : 0)) / questions.length) * 100,
+      (answeredCount / questions.length) * 100,
     );
-    const lastRecord = checked ? records[records.length - 1] : undefined;
 
     return (
       <div className="max-w-2xl mx-auto pb-[calc(6rem+env(safe-area-inset-bottom))] space-y-5">
@@ -660,6 +723,8 @@ export function ConjugationQuizView({
           </div>
         </header>
 
+        {isReviewing && <QuizReviewBadge questionNumber={currentIndex + 1} />}
+
         {/* Prompt Card */}
         <section className="bg-white dark:bg-slate-800/90 border border-[#E2E8F0] dark:border-slate-700/80 rounded-2xl p-5 space-y-3 shadow-2xs">
           <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -686,7 +751,7 @@ export function ConjugationQuizView({
             </p>
           </div>
 
-          {showHint && (
+          {displayedShowHint && (
             <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 px-3 py-2 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
               <Lightbulb className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
               <span className="font-jp leading-relaxed">
@@ -700,14 +765,14 @@ export function ConjugationQuizView({
         {practiceType === 'choice' ? (
           <section className="grid grid-cols-2 gap-3 md:gap-4">
             {currentQuestion.options.map((opt) => {
-              const isSelected = selectedOptionId === opt.id;
+              const isSelected = displayedOptionId === opt.id;
               let cardClass =
                 'bg-[#F8FAFC] dark:bg-slate-800/80 border-2 border-[#E2E8F0] dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:border-teal-300';
 
-              if (!checked && isSelected) {
+              if (!isChecked && isSelected) {
                 cardClass =
                   'bg-[#E6F9F6] dark:bg-teal-950/60 border-2 border-[#00A896] text-[#00897B] dark:text-[#00BFA6] shadow-xs';
-              } else if (checked) {
+              } else if (isChecked) {
                 if (opt.isCorrect) {
                   cardClass =
                     'bg-emerald-50 dark:bg-emerald-950/60 border-2 border-emerald-500 text-emerald-700 dark:text-emerald-300';
@@ -724,8 +789,10 @@ export function ConjugationQuizView({
                 <button
                   key={opt.id}
                   type="button"
-                  disabled={checked}
-                  onClick={() => setSelectedOptionId(opt.id)}
+                  disabled={isChecked}
+                  onClick={() => {
+                    if (!isChecked) setSelectedOptionId(opt.id);
+                  }}
                   className={`min-h-[92px] md:min-h-[108px] rounded-2xl p-3 flex flex-col items-center justify-center text-center gap-1 transition-all active:scale-[0.98] disabled:active:scale-100 ${cardClass}`}
                 >
                   <span
@@ -771,11 +838,11 @@ export function ConjugationQuizView({
               >
                 <button
                   type="button"
-                  disabled={checked}
+                  disabled={isChecked}
                   onClick={() => handleSwitchKanaTarget('hiragana')}
-                  aria-pressed={kanaTarget === 'hiragana'}
+                  aria-pressed={displayedKanaTarget === 'hiragana'}
                   className={`min-w-[44px] min-h-[44px] px-2.5 rounded-lg text-xs font-extrabold font-jp transition-all ${
-                    kanaTarget === 'hiragana'
+                    displayedKanaTarget === 'hiragana'
                       ? 'bg-linear-to-r from-[#00BFA6] to-[#00897B] text-white shadow-2xs'
                       : 'text-slate-600 dark:text-slate-300'
                   }`}
@@ -784,11 +851,11 @@ export function ConjugationQuizView({
                 </button>
                 <button
                   type="button"
-                  disabled={checked}
+                  disabled={isChecked}
                   onClick={() => handleSwitchKanaTarget('katakana')}
-                  aria-pressed={kanaTarget === 'katakana'}
+                  aria-pressed={displayedKanaTarget === 'katakana'}
                   className={`min-w-[44px] min-h-[44px] px-2.5 rounded-lg text-xs font-extrabold font-jp transition-all ${
-                    kanaTarget === 'katakana'
+                    displayedKanaTarget === 'katakana'
                       ? 'bg-linear-to-r from-[#00BFA6] to-[#00897B] text-white shadow-2xs'
                       : 'text-slate-600 dark:text-slate-300'
                   }`}
@@ -802,8 +869,8 @@ export function ConjugationQuizView({
               <input
                 id="conjugation-typing-input"
                 type="text"
-                value={typedInput}
-                disabled={checked}
+                value={displayedTypedInput}
+                disabled={isChecked}
                 autoComplete="off"
                 autoCorrect="off"
                 autoCapitalize="none"
@@ -824,14 +891,14 @@ export function ConjugationQuizView({
                   }
                 }}
                 className={`min-h-[48px] w-full px-4 py-3 pr-12 rounded-xl border-2 font-jp text-lg font-bold transition-colors focus:outline-none ${
-                  checked
-                    ? lastRecord?.isCorrect
+                  isChecked
+                    ? currentRecord?.isCorrect
                       ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-500 text-emerald-800 dark:text-emerald-200'
                       : 'bg-rose-50 dark:bg-rose-950/50 border-rose-400 text-rose-800 dark:text-rose-200'
                     : 'bg-slate-50 dark:bg-slate-900/70 border-[#E2E8F0] dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:border-[#00BFA6] focus:bg-white dark:focus:bg-slate-900'
                 }`}
               />
-              {!checked && typedInput.length > 0 && (
+              {!isChecked && displayedTypedInput.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setTypedInput('')}
@@ -846,15 +913,15 @@ export function ConjugationQuizView({
         )}
 
         {/* Feedback */}
-        {checked && lastRecord && (
+        {isChecked && currentRecord && (
           <div
             className={`rounded-2xl p-3.5 border flex items-start gap-2.5 ${
-              lastRecord.isCorrect
+              currentRecord.isCorrect
                 ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-200'
                 : 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-200'
             }`}
           >
-            {lastRecord.isCorrect ? (
+            {currentRecord.isCorrect ? (
               <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
             ) : (
               <XCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
@@ -862,8 +929,8 @@ export function ConjugationQuizView({
 
             <div className="flex-1 space-y-1 text-xs min-w-0">
               <p className="font-extrabold">
-                {lastRecord.isCorrect
-                  ? `Benar! +${lastRecord.earnedXp} XP`
+                {currentRecord.isCorrect
+                  ? `Benar! +${currentRecord.earnedXp} XP`
                   : `Kurang tepat! Jawaban benar: ${currentQuestion.answer.japanese}${
                       currentQuestion.answer.furigana !==
                       currentQuestion.answer.japanese
@@ -886,40 +953,20 @@ export function ConjugationQuizView({
           </div>
         )}
 
-        {/* Fixed Bottom Footer */}
-        <footer className="fixed bottom-0 inset-x-0 md:left-64 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-[#E2E8F0] dark:border-slate-800 pb-[env(safe-area-inset-bottom)]">
-          <div className="max-w-2xl mx-auto px-4 md:px-8 py-3 flex items-center justify-between gap-2">
-            <span className="text-xs font-bold text-slate-600 dark:text-slate-300">
-              Soal {currentIndex + 1}/{questions.length}
-            </span>
-
-            <button
-              type="button"
-              onClick={() => setShowHint((v) => !v)}
-              className={`min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold border transition-colors ${
-                showHint
-                  ? 'bg-amber-100 border-amber-300 text-amber-800 dark:bg-amber-950/60 dark:border-amber-700 dark:text-amber-300'
-                  : 'bg-slate-50 border-[#E2E8F0] text-slate-600 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300'
-              }`}
-            >
-              <Lightbulb className="w-3.5 h-3.5 text-amber-500" />
-              <span>Petunjuk</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={!checked && !canCheck}
-              onClick={handleCheckOrNext}
-              className="min-h-[44px] px-7 py-2.5 rounded-full bg-[#00796B] hover:bg-[#00695C] text-white font-extrabold text-xs shadow-sm active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
-            >
-              {!checked
-                ? 'Periksa'
-                : currentIndex + 1 < questions.length
-                  ? 'Lanjut'
-                  : 'Selesai'}
-            </button>
-          </div>
-        </footer>
+        <QuizFooter
+          currentIndex={currentIndex}
+          highestIndex={highestIndex}
+          totalQuestions={questions.length}
+          isChecked={isChecked}
+          isReviewing={isReviewing}
+          canCheck={canCheck}
+          showHint={displayedShowHint}
+          onToggleHint={() => setShowHint((v) => !v)}
+          onPrev={() => navigateToQuestion(currentIndex - 1)}
+          onNext={() => navigateToQuestion(currentIndex + 1)}
+          onJumpToActive={() => navigateToQuestion(highestIndex)}
+          onCheckOrNext={handleCheckOrNext}
+        />
       </div>
     );
   }
@@ -927,11 +974,11 @@ export function ConjugationQuizView({
   // =========================================================================
   // SUMMARY PHASE
   // =========================================================================
-  const totalCount = records.length;
-  const correctCount = records.filter((r) => r.isCorrect).length;
+  const totalCount = orderedRecords.length;
+  const correctCount = orderedRecords.filter((r) => r.isCorrect).length;
   const accuracy =
     totalCount > 0 ? Math.round((correctCount / totalCount) * 100) : 0;
-  const wrongRecords = records.filter((r) => !r.isCorrect);
+  const wrongRecords = orderedRecords.filter((r) => !r.isCorrect);
   const scoreMascot = getQuizScoreMascot(accuracy);
 
   const handleRetryWrong = () => {

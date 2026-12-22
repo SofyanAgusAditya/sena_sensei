@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -46,6 +46,8 @@ import {
   stopSpeech,
   subscribeJapaneseVoices,
 } from '../utils/speech';
+import { useQuizArrowNavigation } from '../hooks/useQuizArrowNavigation';
+import { QuizFooter, QuizReviewBadge } from './QuizNavControls';
 import { SenaMascot, getQuizScoreMascot } from './SenaMascot';
 import { SpeakButton } from './SpeakButton';
 
@@ -55,6 +57,7 @@ interface KanaViewProps {
   hapticEnabled: boolean;
   onRecordKanaAnswer: (isCorrect: boolean) => void;
   onOpenSubView: (view: SubView) => void;
+  onQuizPlayingChange?: (playing: boolean) => void;
 }
 
 type SearchFilter = 'all' | 'vocab' | 'kanji' | 'bunpo';
@@ -63,6 +66,7 @@ type KanaQuizPhase = 'off' | 'setup' | 'playing' | 'summary';
 
 interface KanaQuizAnswerRecord {
   question: KanaQuizQuestion;
+  chosenOptionId: string;
   chosenLabel: string;
   isCorrect: boolean;
 }
@@ -119,6 +123,7 @@ export function KanaView({
   hapticEnabled,
   onRecordKanaAnswer,
   onOpenSubView,
+  onQuizPlayingChange,
 }: KanaViewProps) {
   const [query, setQuery] = useState('');
   const [searchFilter, setSearchFilter] = useState<SearchFilter>('all');
@@ -134,14 +139,18 @@ export function KanaView({
   const [quizCount, setQuizCount] = useState<number>(10);
   const [quizQuestions, setQuizQuestions] = useState<KanaQuizQuestion[]>([]);
   const [quizIndex, setQuizIndex] = useState(0);
-  const [chosenOptionId, setChosenOptionId] = useState<string | null>(null);
-  const [quizRecords, setQuizRecords] = useState<KanaQuizAnswerRecord[]>([]);
+  const [highestQuizIndex, setHighestQuizIndex] = useState(0);
+  const [quizRecordsByIndex, setQuizRecordsByIndex] = useState<
+    Record<number, KanaQuizAnswerRecord>
+  >({});
   const [kanaStats, setKanaStats] = useState<KanaStatsMap>(() =>
     loadKanaStats(),
   );
   const [audioRatePlaying, setAudioRatePlaying] = useState<
     'normal' | 'slow' | null
   >(null);
+
+  const autoPlayedIndicesRef = useRef<Set<number>>(new Set());
 
   const speechSupported = isSpeechSupported();
   const voiceState = useSyncExternalStore(
@@ -156,25 +165,47 @@ export function KanaView({
   const isSearching = normalizedQuery.length > 0;
 
   useEffect(() => {
+    onQuizPlayingChange?.(quizPhase === 'playing');
+    if (quizPhase !== 'playing') {
+      stopSpeech();
+      setAudioRatePlaying(null);
+    }
     return () => {
+      onQuizPlayingChange?.(false);
       stopSpeech();
     };
-  }, []);
+  }, [onQuizPlayingChange, quizPhase]);
 
   const currentQuizQuestion = quizQuestions[quizIndex];
+  const currentQuizRecord = quizRecordsByIndex[quizIndex];
+  const isCurrentAnswered = Boolean(currentQuizRecord);
+  const isReviewing = quizIndex < highestQuizIndex && isCurrentAnswered;
+  const displayedChosenOptionId = currentQuizRecord?.chosenOptionId ?? null;
+  const answeredCount = Object.keys(quizRecordsByIndex).length;
+
+  const orderedQuizRecords = useMemo(
+    () =>
+      quizQuestions
+        .map((_, idx) => quizRecordsByIndex[idx])
+        .filter((r): r is KanaQuizAnswerRecord => Boolean(r)),
+    [quizQuestions, quizRecordsByIndex],
+  );
 
   useEffect(() => {
     if (
       quizPhase !== 'playing' ||
       !currentQuizQuestion ||
       currentQuizQuestion.mode !== 'audio_to_kana' ||
-      chosenOptionId !== null
+      isCurrentAnswered ||
+      isReviewing ||
+      autoPlayedIndicesRef.current.has(quizIndex)
     ) {
       return;
     }
     if (!speechSupported) return;
 
     const timer = window.setTimeout(() => {
+      autoPlayedIndicesRef.current.add(quizIndex);
       speakJapanese(currentQuizQuestion.audioText, {
         rate: speechRate,
         onStart: () => setAudioRatePlaying('normal'),
@@ -189,8 +220,9 @@ export function KanaView({
       setAudioRatePlaying(null);
     };
   }, [
-    chosenOptionId,
     currentQuizQuestion,
+    isCurrentAnswered,
+    isReviewing,
     quizIndex,
     quizPhase,
     speechRate,
@@ -278,6 +310,28 @@ export function KanaView({
     });
   };
 
+  const navigateToKanaQuestion = (targetIndex: number) => {
+    if (
+      targetIndex < 0 ||
+      targetIndex > highestQuizIndex ||
+      targetIndex === quizIndex
+    ) {
+      return;
+    }
+    stopSpeech();
+    setAudioRatePlaying(null);
+    setQuizIndex(targetIndex);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  useQuizArrowNavigation({
+    enabled: quizPhase === 'playing',
+    canGoPrev: quizIndex > 0,
+    canGoNext: quizIndex < highestQuizIndex,
+    onPrev: () => navigateToKanaQuestion(quizIndex - 1),
+    onNext: () => navigateToKanaQuestion(quizIndex + 1),
+  });
+
   const startKanaQuiz = (customQuestions?: KanaQuizQuestion[]) => {
     const generated =
       customQuestions ??
@@ -293,14 +347,15 @@ export function KanaView({
     stopSpeech();
     setQuizQuestions(generated);
     setQuizIndex(0);
-    setChosenOptionId(null);
-    setQuizRecords([]);
+    setHighestQuizIndex(0);
+    setQuizRecordsByIndex({});
+    autoPlayedIndicesRef.current.clear();
     setAudioRatePlaying(null);
     setQuizPhase('playing');
   };
 
   const handleSelectKanaOption = (optionId: string) => {
-    if (!currentQuizQuestion || chosenOptionId !== null) return;
+    if (!currentQuizQuestion || quizRecordsByIndex[quizIndex]) return;
     const chosenOpt = currentQuizQuestion.options.find(
       (o) => o.id === optionId,
     );
@@ -308,15 +363,15 @@ export function KanaView({
 
     const isCorrect = chosenOpt.isCorrect;
     triggerHaptic(isCorrect ? 'success' : 'error', hapticEnabled);
-    setChosenOptionId(optionId);
-    setQuizRecords((prev) => [
+    setQuizRecordsByIndex((prev) => ({
       ...prev,
-      {
+      [quizIndex]: {
         question: currentQuizQuestion,
+        chosenOptionId: optionId,
         chosenLabel: chosenOpt.label,
         isCorrect,
       },
-    ]);
+    }));
 
     setKanaStats((prev) => {
       const next = recordKanaStat(prev, {
@@ -334,11 +389,19 @@ export function KanaView({
   };
 
   const handleNextKanaQuestion = () => {
+    if (isReviewing) {
+      navigateToKanaQuestion(highestQuizIndex);
+      return;
+    }
+    if (!isCurrentAnswered) return;
+
     stopSpeech();
     setAudioRatePlaying(null);
     if (quizIndex + 1 < quizQuestions.length) {
-      setQuizIndex((i) => i + 1);
-      setChosenOptionId(null);
+      const nextIndex = quizIndex + 1;
+      setQuizIndex(nextIndex);
+      setHighestQuizIndex((prev) => Math.max(prev, nextIndex));
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } else {
       setQuizPhase('summary');
     }
@@ -584,17 +647,13 @@ export function KanaView({
     }
 
     if (quizPhase === 'playing' && currentQuizQuestion) {
-      const answered = chosenOptionId !== null;
-      const lastRecord = answered
-        ? quizRecords[quizRecords.length - 1]
-        : undefined;
-      const correctSoFar = quizRecords.filter((r) => r.isCorrect).length;
+      const correctSoFar = orderedQuizRecords.filter((r) => r.isCorrect).length;
       const progressPercent = Math.round(
-        ((quizIndex + (answered ? 1 : 0)) / quizQuestions.length) * 100,
+        (answeredCount / quizQuestions.length) * 100,
       );
 
       return (
-        <div className="max-w-2xl mx-auto space-y-5">
+        <div className="max-w-2xl mx-auto pb-[calc(6rem+env(safe-area-inset-bottom))] space-y-5">
           {/* Header */}
           <header className="flex items-center gap-3">
             <button
@@ -612,7 +671,7 @@ export function KanaView({
             <div className="flex-1 min-w-0 space-y-1">
               <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400">
                 <span>
-                  Soal {quizIndex + 1}/{quizQuestions.length}
+                  Terjawab: {answeredCount}/{quizQuestions.length}
                 </span>
                 <span className="text-[#00897B] dark:text-[#00BFA6]">
                   Benar: {correctSoFar}
@@ -626,6 +685,8 @@ export function KanaView({
               </div>
             </div>
           </header>
+
+          {isReviewing && <QuizReviewBadge questionNumber={quizIndex + 1} />}
 
           {/* Prompt Card */}
           <section className="bg-white dark:bg-slate-800/90 border border-[#E2E8F0] dark:border-slate-700/80 rounded-2xl p-6 text-center space-y-3 shadow-2xs">
@@ -721,11 +782,11 @@ export function KanaView({
           {/* 2x2 Choice Grid */}
           <section className="grid grid-cols-2 gap-3 md:gap-4">
             {currentQuizQuestion.options.map((opt) => {
-              const isChosen = chosenOptionId === opt.id;
+              const isChosen = displayedChosenOptionId === opt.id;
               let cardClass =
                 'bg-white dark:bg-slate-800/90 border-2 border-[#E2E8F0] dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:border-teal-300';
 
-              if (answered) {
+              if (isCurrentAnswered) {
                 if (opt.isCorrect) {
                   cardClass =
                     'bg-emerald-50 dark:bg-emerald-950/60 border-2 border-emerald-500 text-emerald-700 dark:text-emerald-300';
@@ -742,7 +803,7 @@ export function KanaView({
                 <button
                   key={opt.id}
                   type="button"
-                  disabled={answered}
+                  disabled={isCurrentAnswered}
                   onClick={() => handleSelectKanaOption(opt.id)}
                   className={`min-h-[88px] md:min-h-[104px] rounded-2xl p-3 flex items-center justify-center transition-all active:scale-[0.97] disabled:active:scale-100 ${cardClass}`}
                 >
@@ -760,65 +821,67 @@ export function KanaView({
             })}
           </section>
 
-          {/* Immediate Feedback & Next Button */}
-          {answered && lastRecord && (
-            <div className="space-y-3">
-              <div
-                className={`rounded-2xl p-3.5 border flex items-center justify-between gap-3 ${
-                  lastRecord.isCorrect
-                    ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-200'
-                    : 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-200'
-                }`}
-              >
-                <div className="flex items-start gap-2.5 min-w-0">
-                  {lastRecord.isCorrect ? (
-                    <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                  ) : (
-                    <XCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                  )}
-                  <div className="text-xs space-y-0.5">
-                    <p className="font-extrabold">
-                      {lastRecord.isCorrect
-                        ? 'Tepat!'
-                        : `Kurang tepat! Jawaban benar: ${
-                            currentQuizQuestion.mode === 'kana_to_romaji'
-                              ? currentQuizQuestion.romaji
-                              : currentQuizQuestion.kana
-                          }`}
-                    </p>
-                    <p className="font-jp opacity-90">
-                      {currentQuizQuestion.kana} ({currentQuizQuestion.romaji})
-                    </p>
-                  </div>
+          {/* Immediate Feedback */}
+          {isCurrentAnswered && currentQuizRecord && (
+            <div
+              className={`rounded-2xl p-3.5 border flex items-center justify-between gap-3 ${
+                currentQuizRecord.isCorrect
+                  ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-200'
+                  : 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-200'
+              }`}
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                {currentQuizRecord.isCorrect ? (
+                  <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                ) : (
+                  <XCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                )}
+                <div className="text-xs space-y-0.5">
+                  <p className="font-extrabold">
+                    {currentQuizRecord.isCorrect
+                      ? 'Tepat!'
+                      : `Kurang tepat! Jawaban benar: ${
+                          currentQuizQuestion.mode === 'kana_to_romaji'
+                            ? currentQuizQuestion.romaji
+                            : currentQuizQuestion.kana
+                        }`}
+                  </p>
+                  <p className="font-jp opacity-90">
+                    {currentQuizQuestion.kana} ({currentQuizQuestion.romaji})
+                  </p>
                 </div>
-                <SpeakButton
-                  text={currentQuizQuestion.audioText}
-                  rate={speechRate}
-                  label="Dengar"
-                />
               </div>
-
-              <button
-                type="button"
-                onClick={handleNextKanaQuestion}
-                className="min-h-[48px] w-full py-3.5 px-5 rounded-2xl bg-linear-to-r from-[#00BFA6] to-[#00897B] text-white font-extrabold text-sm shadow-sm active:scale-[0.98] transition-transform"
-              >
-                {quizIndex + 1 < quizQuestions.length
-                  ? 'Soal Berikutnya'
-                  : 'Lihat Hasil'}
-              </button>
+              <SpeakButton
+                text={currentQuizQuestion.audioText}
+                rate={speechRate}
+                label="Dengar"
+              />
             </div>
           )}
+
+          <QuizFooter
+            currentIndex={quizIndex}
+            highestIndex={highestQuizIndex}
+            totalQuestions={quizQuestions.length}
+            isChecked={isCurrentAnswered}
+            isReviewing={isReviewing}
+            instantCheckMode
+            onPrev={() => navigateToKanaQuestion(quizIndex - 1)}
+            onNext={() => navigateToKanaQuestion(quizIndex + 1)}
+            onJumpToActive={() => navigateToKanaQuestion(highestQuizIndex)}
+            onCheckOrNext={handleNextKanaQuestion}
+            finishLabel="Lihat Hasil"
+          />
         </div>
       );
     }
 
     // Kana Quiz Summary
-    const totalCount = quizRecords.length;
-    const correctCount = quizRecords.filter((r) => r.isCorrect).length;
+    const totalCount = orderedQuizRecords.length;
+    const correctCount = orderedQuizRecords.filter((r) => r.isCorrect).length;
     const accuracy =
       totalCount > 0 ? Math.round((correctCount / totalCount) * 100) : 0;
-    const sessionMistakes = quizRecords.filter((r) => !r.isCorrect);
+    const sessionMistakes = orderedQuizRecords.filter((r) => !r.isCorrect);
     const scoreMascot = getQuizScoreMascot(accuracy);
 
     const handleRetrySessionMistakes = () => {

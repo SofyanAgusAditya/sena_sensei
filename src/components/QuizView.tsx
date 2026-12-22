@@ -74,9 +74,11 @@ import {
   stopSpeech,
   subscribeJapaneseVoices,
 } from '../utils/speech';
+import { useQuizArrowNavigation } from '../hooks/useQuizArrowNavigation';
 import { getNewCardsIntroducedToday } from '../utils/storage';
 import { ConjugationQuizView } from './ConjugationQuizView';
 import { NumbersQuizView } from './NumbersQuizView';
+import { QuizFooter, QuizReviewBadge } from './QuizNavControls';
 import { SenaMascot, getQuizScoreMascot } from './SenaMascot';
 import { SpeakButton } from './SpeakButton';
 
@@ -111,6 +113,10 @@ type ActiveQuizQuestion =
 
 interface QuizAnswerRecord {
   question: ActiveQuizQuestion;
+  selectedOptionId: string | null;
+  typedInput: string;
+  kanaTarget: KanaTarget;
+  selectedChunkIds: string[];
   chosenLabel: string;
   correctLabel: string;
   correctReading?: string;
@@ -236,31 +242,62 @@ export function QuizView({
   // Active quiz state
   const [questions, setQuestions] = useState<ActiveQuizQuestion[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [highestIndex, setHighestIndex] = useState(0);
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
   const [typedInput, setTypedInput] = useState('');
   const [kanaTarget, setKanaTarget] = useState<KanaTarget>('hiragana');
   const [selectedChunkIds, setSelectedChunkIds] = useState<string[]>([]);
-  const [checked, setChecked] = useState(false);
   const [showHint, setShowHint] = useState(false);
   const [combo, setCombo] = useState(0);
   const [bestCombo, setBestCombo] = useState(0);
   const [sessionXp, setSessionXp] = useState(0);
-  const [records, setRecords] = useState<QuizAnswerRecord[]>([]);
+  const [recordsByIndex, setRecordsByIndex] = useState<
+    Record<number, QuizAnswerRecord>
+  >({});
   const [dictationPlayingRate, setDictationPlayingRate] = useState<
     'normal' | 'slow' | null
   >(null);
 
   const isComposingRef = useRef(false);
   const feedbackRef = useRef<HTMLDivElement>(null);
+  const justCheckedRef = useRef(false);
+  const autoPlayedIndicesRef = useRef<Set<number>>(new Set());
+
+  const currentQuestion = questions[currentIndex];
+  const currentRecord = recordsByIndex[currentIndex];
+  const isChecked = Boolean(currentRecord);
+  const isReviewing = currentIndex < highestIndex && isChecked;
+  const displayedOptionId = currentRecord
+    ? currentRecord.selectedOptionId
+    : selectedOptionId;
+  const displayedTypedInput = currentRecord
+    ? currentRecord.typedInput
+    : typedInput;
+  const displayedKanaTarget = currentRecord
+    ? currentRecord.kanaTarget
+    : kanaTarget;
+  const displayedChunkIds = currentRecord
+    ? currentRecord.selectedChunkIds
+    : selectedChunkIds;
+  const displayedShowHint = isReviewing ? false : showHint;
+
+  const orderedRecords = useMemo(
+    () =>
+      questions
+        .map((_, idx) => recordsByIndex[idx])
+        .filter((r): r is QuizAnswerRecord => Boolean(r)),
+    [questions, recordsByIndex],
+  );
 
   useEffect(() => {
-    if (checked && feedbackRef.current) {
+    if (isChecked && justCheckedRef.current && feedbackRef.current) {
+      justCheckedRef.current = false;
       feedbackRef.current.scrollIntoView({
         behavior: 'smooth',
         block: 'nearest',
       });
     }
-  }, [checked]);
+  }, [isChecked]);
 
   const speechSupported = isSpeechSupported();
   const voiceState = useSyncExternalStore(
@@ -298,21 +335,22 @@ export function QuizView({
     };
   }, [phase, subModePhase, onQuizPlayingChange]);
 
-  const currentQuestion = questions[currentIndex];
-
   // Auto-play audio on new Dictation question
   useEffect(() => {
     if (
       phase !== 'playing' ||
       !currentQuestion ||
       currentQuestion.kind !== 'dictation' ||
-      checked
+      isChecked ||
+      isReviewing ||
+      autoPlayedIndicesRef.current.has(currentIndex)
     ) {
       return;
     }
     if (!speechSupported) return;
 
     const timer = window.setTimeout(() => {
+      autoPlayedIndicesRef.current.add(currentIndex);
       speakJapanese(currentQuestion.data.audioText, {
         rate: progress.speechRate,
         voiceURI: progress.preferredVoiceURI,
@@ -328,9 +366,10 @@ export function QuizView({
       setDictationPlayingRate(null);
     };
   }, [
-    checked,
     currentIndex,
     currentQuestion,
+    isChecked,
+    isReviewing,
     phase,
     progress.preferredVoiceURI,
     progress.speechRate,
@@ -452,11 +491,34 @@ export function QuizView({
     setSelectedOptionId(null);
     setTypedInput('');
     setSelectedChunkIds([]);
-    setChecked(false);
     setShowHint(false);
     setDictationPlayingRate(null);
     isComposingRef.current = false;
   };
+
+  const navigateToQuestion = (targetIndex: number) => {
+    if (
+      targetIndex < 0 ||
+      targetIndex > highestIndex ||
+      targetIndex === currentIndex
+    ) {
+      return;
+    }
+    stopSpeech();
+    setDictationPlayingRate(null);
+    isComposingRef.current = false;
+    justCheckedRef.current = false;
+    setCurrentIndex(targetIndex);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  useQuizArrowNavigation({
+    enabled: phase === 'playing',
+    canGoPrev: currentIndex > 0,
+    canGoNext: currentIndex < highestIndex,
+    onPrev: () => navigateToQuestion(currentIndex - 1),
+    onNext: () => navigateToQuestion(currentIndex + 1),
+  });
 
   const startNewQuiz = (customQuestions?: ActiveQuizQuestion[]) => {
     if (!customQuestions && effectiveQuestionCount <= 0) return;
@@ -514,11 +576,14 @@ export function QuizView({
 
     setQuestions(generated);
     setCurrentIndex(0);
+    setHighestIndex(0);
     resetQuestionInteractions();
     setCombo(0);
     setBestCombo(0);
     setSessionXp(0);
-    setRecords([]);
+    setRecordsByIndex({});
+    justCheckedRef.current = false;
+    autoPlayedIndicesRef.current.clear();
     setPhase('playing');
   };
 
@@ -536,7 +601,7 @@ export function QuizView({
   };
 
   const handleTypedInputChange = (rawValue: string) => {
-    if (checked) return;
+    if (isChecked) return;
     if (isComposingRef.current) {
       setTypedInput(rawValue);
       return;
@@ -545,12 +610,13 @@ export function QuizView({
   };
 
   const handleSwitchKanaTarget = (nextTarget: KanaTarget) => {
+    if (isChecked) return;
     setKanaTarget(nextTarget);
     setTypedInput((prev) => convertRomajiToKana(prev, nextTarget));
   };
 
   const handleToggleChunk = (chunkId: string) => {
-    if (checked) return;
+    if (isChecked) return;
     setSelectedChunkIds((prev) =>
       prev.includes(chunkId)
         ? prev.filter((id) => id !== chunkId)
@@ -575,8 +641,13 @@ export function QuizView({
   const handleCheckOrNext = () => {
     if (!currentQuestion) return;
 
-    if (!checked) {
-      if (!canCheckCurrentQuestion) return;
+    if (isReviewing) {
+      navigateToQuestion(highestIndex);
+      return;
+    }
+
+    if (!isChecked) {
+      if (recordsByIndex[currentIndex] || !canCheckCurrentQuestion) return;
 
       let isCorrect = false;
       let chosenLabel = '';
@@ -584,6 +655,7 @@ export function QuizView({
       let correctReading: string | undefined;
       let promptSummary = '';
       let audioText: string | undefined;
+      let flushedTypedInput = typedInput;
 
       switch (currentQuestion.kind) {
         case 'choice': {
@@ -607,6 +679,7 @@ export function QuizView({
             convertRomajiToKana(typedInput, kanaTarget, {
               flushFinalN: true,
             }).trim() || typedInput.trim();
+          flushedTypedInput = displayAnswer;
           setTypedInput(displayAnswer);
           isCorrect = isTypingAnswerCorrect(
             typedInput,
@@ -659,15 +732,19 @@ export function QuizView({
       const nextCombo = isCorrect ? combo + 1 : 0;
       const earnedXp = isCorrect ? 10 + (nextCombo >= 3 ? 5 : 0) : 0;
 
+      justCheckedRef.current = true;
       setCombo(nextCombo);
       setBestCombo((prev) => Math.max(prev, nextCombo));
       setSessionXp((prev) => prev + earnedXp);
-      setChecked(true);
 
-      setRecords((prev) => [
+      setRecordsByIndex((prev) => ({
         ...prev,
-        {
+        [currentIndex]: {
           question: currentQuestion,
+          selectedOptionId,
+          typedInput: flushedTypedInput,
+          kanaTarget,
+          selectedChunkIds: [...selectedChunkIds],
           chosenLabel,
           correctLabel,
           correctReading,
@@ -676,7 +753,7 @@ export function QuizView({
           isCorrect,
           earnedXp,
         },
-      ]);
+      }));
 
       switch (currentQuestion.kind) {
         case 'choice':
@@ -715,9 +792,13 @@ export function QuizView({
 
     // Move to next question or summary
     stopSpeech();
+    setDictationPlayingRate(null);
     if (currentIndex + 1 < questions.length) {
-      setCurrentIndex((i) => i + 1);
+      const nextIndex = currentIndex + 1;
+      setCurrentIndex(nextIndex);
+      setHighestIndex((prev) => Math.max(prev, nextIndex));
       resetQuestionInteractions();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } else {
       setPhase('summary');
     }
@@ -1364,10 +1445,10 @@ export function QuizView({
   // PHASE 2: LAYAR PENGERJAAN QUIZ AKTIF (PLAYING)
   // =========================================================================
   if (phase === 'playing' && currentQuestion) {
+    const answeredCount = Object.keys(recordsByIndex).length;
     const progressPercent = Math.round(
-      ((currentIndex + (checked ? 1 : 0)) / questions.length) * 100,
+      (answeredCount / questions.length) * 100,
     );
-    const lastRecord = checked ? records[records.length - 1] : undefined;
 
     const badgeText = (() => {
       switch (currentQuestion.kind) {
@@ -1439,6 +1520,8 @@ export function QuizView({
             </div>
           </header>
 
+          {isReviewing && <QuizReviewBadge questionNumber={currentIndex + 1} />}
+
           {/* Area Pertanyaan */}
           <section className="bg-white dark:bg-slate-800/90 border border-[#E2E8F0] dark:border-slate-700/80 rounded-2xl p-4 space-y-3 shadow-2xs">
             <div className="flex items-center justify-between gap-2">
@@ -1457,13 +1540,13 @@ export function QuizView({
             {/* Prompt per mode */}
             {currentQuestion.kind === 'choice' && (() => {
               const q = currentQuestion.data;
-              const selectedOpt = selectedOptionId
-                ? q.options.find((o) => o.id === selectedOptionId)
+              const selectedOpt = displayedOptionId
+                ? q.options.find((o) => o.id === displayedOptionId)
                 : undefined;
 
               if (q.layout === 'bunpo_cloze') {
-                const blankClass = checked
-                  ? lastRecord?.isCorrect
+                const blankClass = isChecked
+                  ? currentRecord?.isCorrect
                     ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-500 text-emerald-700 dark:text-emerald-300'
                     : 'bg-rose-50 dark:bg-rose-950/60 border-rose-400 text-rose-700 dark:text-rose-300'
                   : selectedOpt
@@ -1471,7 +1554,7 @@ export function QuizView({
                     : 'bg-teal-50/70 dark:bg-teal-950/40 border-dashed border-[#00A896] text-[#00897B] dark:text-[#00BFA6] tracking-widest';
 
                 const showClozeFuri =
-                  (!hardMode || checked) &&
+                  (!hardMode || isChecked) &&
                   Boolean(q.clozeFuriganaBefore || q.clozeFuriganaAfter);
 
                 return (
@@ -1516,7 +1599,7 @@ export function QuizView({
                     >
                       {q.promptMain}
                     </h2>
-                    {q.promptReading && (!hardMode || checked) && (
+                    {q.promptReading && (!hardMode || isChecked) && (
                       <p className="font-jp text-xs font-semibold text-[#00897B] dark:text-[#00BFA6]">
                         {q.promptReading}
                       </p>
@@ -1616,16 +1699,16 @@ export function QuizView({
                   {currentQuestion.data.spacedBeforeBlank}
                   <span
                     className={`inline-flex items-center justify-center min-w-[60px] px-2.5 py-0.5 mx-1 rounded-xl border-2 align-baseline transition-colors ${
-                      checked
-                        ? lastRecord?.isCorrect
+                      isChecked
+                        ? currentRecord?.isCorrect
                           ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-500 text-emerald-700 dark:text-emerald-300'
                           : 'bg-rose-50 dark:bg-rose-950/60 border-rose-400 text-rose-700 dark:text-rose-300'
-                        : selectedOptionId
+                        : displayedOptionId
                           ? 'bg-[#E6F9F6] dark:bg-teal-950/60 border-[#00A896] text-[#00897B] dark:text-[#00BFA6]'
                           : 'bg-teal-50/70 dark:bg-teal-950/40 border-dashed border-[#00A896] text-[#00897B] dark:text-[#00BFA6] tracking-widest'
                     }`}
                   >
-                    {selectedOptionId ?? '(   )'}
+                    {displayedOptionId ?? '(   )'}
                   </span>
                   {currentQuestion.data.spacedAfterBlank}
                 </p>
@@ -1651,7 +1734,7 @@ export function QuizView({
               </div>
             )}
 
-            {showHint && hintText && (
+            {displayedShowHint && hintText && (
               <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 px-3 py-2 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
                 <Lightbulb className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
                 <span className="font-jp leading-relaxed">{hintText}</span>
@@ -1702,15 +1785,15 @@ export function QuizView({
                 } gap-2.5 md:gap-3.5`}
               >
                 {items.map((opt) => {
-                  const isSelected = selectedOptionId === opt.id;
+                  const isSelected = displayedOptionId === opt.id;
 
                   let cardClass =
                     'bg-[#F8FAFC] dark:bg-slate-800/80 border-2 border-[#E2E8F0] dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:border-teal-300';
 
-                  if (!checked && isSelected) {
+                  if (!isChecked && isSelected) {
                     cardClass =
                       'bg-[#E6F9F6] dark:bg-teal-950/60 border-2 border-[#00A896] text-[#00897B] dark:text-[#00BFA6] shadow-xs';
-                  } else if (checked) {
+                  } else if (isChecked) {
                     if (opt.isCorrectOption) {
                       cardClass =
                         'bg-emerald-50 dark:bg-emerald-950/60 border-2 border-emerald-500 text-emerald-700 dark:text-emerald-300';
@@ -1726,7 +1809,7 @@ export function QuizView({
                   const showSub =
                     isChoice &&
                     Boolean(opt.subText) &&
-                    (!hardMode || checked);
+                    (!hardMode || isChecked);
 
                   const cardHeightClass = !isChoice
                     ? 'min-h-[76px] md:min-h-[88px] p-3'
@@ -1738,8 +1821,10 @@ export function QuizView({
                     <button
                       key={opt.id}
                       type="button"
-                      disabled={checked}
-                      onClick={() => setSelectedOptionId(opt.id)}
+                      disabled={isChecked}
+                      onClick={() => {
+                        if (!isChecked) setSelectedOptionId(opt.id);
+                      }}
                       className={`${cardHeightClass} rounded-2xl flex flex-col items-center justify-center text-center gap-1 transition-all active:scale-[0.98] disabled:active:scale-100 ${cardClass}`}
                     >
                       {isJapaneseOption ? (
@@ -1791,12 +1876,12 @@ export function QuizView({
                 >
                   <button
                     type="button"
-                    disabled={checked}
+                    disabled={isChecked}
                     onClick={() => handleSwitchKanaTarget('hiragana')}
-                    aria-pressed={kanaTarget === 'hiragana'}
+                    aria-pressed={displayedKanaTarget === 'hiragana'}
                     title="Konversi Romaji ke Hiragana"
                     className={`min-w-[44px] min-h-[44px] px-2.5 rounded-lg text-xs font-extrabold font-jp transition-all ${
-                      kanaTarget === 'hiragana'
+                      displayedKanaTarget === 'hiragana'
                         ? 'bg-linear-to-r from-[#00BFA6] to-[#00897B] text-white shadow-2xs'
                         : 'text-slate-600 dark:text-slate-300'
                     }`}
@@ -1805,12 +1890,12 @@ export function QuizView({
                   </button>
                   <button
                     type="button"
-                    disabled={checked}
+                    disabled={isChecked}
                     onClick={() => handleSwitchKanaTarget('katakana')}
-                    aria-pressed={kanaTarget === 'katakana'}
+                    aria-pressed={displayedKanaTarget === 'katakana'}
                     title="Konversi Romaji ke Katakana"
                     className={`min-w-[44px] min-h-[44px] px-2.5 rounded-lg text-xs font-extrabold font-jp transition-all ${
-                      kanaTarget === 'katakana'
+                      displayedKanaTarget === 'katakana'
                         ? 'bg-linear-to-r from-[#00BFA6] to-[#00897B] text-white shadow-2xs'
                         : 'text-slate-600 dark:text-slate-300'
                     }`}
@@ -1824,8 +1909,8 @@ export function QuizView({
                 <input
                   id="active-quiz-typing-input"
                   type="text"
-                  value={typedInput}
-                  disabled={checked}
+                  value={displayedTypedInput}
+                  disabled={isChecked}
                   autoComplete="off"
                   autoCorrect="off"
                   autoCapitalize="none"
@@ -1846,15 +1931,15 @@ export function QuizView({
                     }
                   }}
                   className={`min-h-[48px] w-full px-4 py-3 pr-12 rounded-xl border-2 font-jp text-lg font-bold transition-colors focus:outline-none ${
-                    checked
-                      ? lastRecord?.isCorrect
+                    isChecked
+                      ? currentRecord?.isCorrect
                         ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-500 text-emerald-800 dark:text-emerald-200'
                         : 'bg-rose-50 dark:bg-rose-950/50 border-rose-400 text-rose-800 dark:text-rose-200'
                       : 'bg-slate-50 dark:bg-slate-900/70 border-[#E2E8F0] dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:border-[#00BFA6] focus:bg-white dark:focus:bg-slate-900'
                   }`}
                 />
 
-                {!checked && typedInput.length > 0 && (
+                {!isChecked && displayedTypedInput.length > 0 && (
                   <button
                     type="button"
                     onClick={() => setTypedInput('')}
@@ -1879,10 +1964,10 @@ export function QuizView({
               <div className="bg-white dark:bg-slate-800/90 border border-[#E2E8F0] dark:border-slate-700/80 rounded-2xl p-4 space-y-2.5 shadow-2xs">
                 <div className="flex items-center justify-between gap-2">
                   <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
-                    Susunan Jawabanmu ({selectedChunkIds.length}/
+                    Susunan Jawabanmu ({displayedChunkIds.length}/
                     {currentQuestion.data.chunks.length})
                   </p>
-                  {!checked && selectedChunkIds.length > 0 && (
+                  {!isChecked && displayedChunkIds.length > 0 && (
                     <button
                       type="button"
                       onClick={() => setSelectedChunkIds([])}
@@ -1896,19 +1981,19 @@ export function QuizView({
 
                 <div
                   className={`min-h-[76px] rounded-xl border-2 border-dashed p-3 flex flex-wrap items-center gap-2.5 transition-colors ${
-                    checked
-                      ? lastRecord?.isCorrect
+                    isChecked
+                      ? currentRecord?.isCorrect
                         ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-400'
                         : 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-400'
                       : 'bg-slate-50/80 dark:bg-slate-900/50 border-slate-300 dark:border-slate-600'
                   }`}
                 >
-                  {selectedChunkIds.length === 0 ? (
+                  {displayedChunkIds.length === 0 ? (
                     <p className="text-xs text-slate-400 dark:text-slate-500">
                       Ketuk potongan frasa di bawah sesuai urutan kalimat...
                     </p>
                   ) : (
-                    selectedChunkIds.map((chunkId) => {
+                    displayedChunkIds.map((chunkId) => {
                       const chunk = currentQuestion.data.chunks.find(
                         (c) => c.id === chunkId,
                       );
@@ -1917,11 +2002,11 @@ export function QuizView({
                         <button
                           key={chunk.id}
                           type="button"
-                          disabled={checked}
+                          disabled={isChecked}
                           onClick={() => handleToggleChunk(chunk.id)}
                           className={`min-h-[44px] px-3.5 py-2 rounded-xl border font-jp text-base font-bold tracking-wide transition-all active:scale-95 disabled:active:scale-100 ${
-                            checked
-                              ? lastRecord?.isCorrect
+                            isChecked
+                              ? currentRecord?.isCorrect
                                 ? 'bg-emerald-100 dark:bg-emerald-900/60 border-emerald-400 text-emerald-800 dark:text-emerald-200'
                                 : 'bg-rose-100 dark:bg-rose-900/60 border-rose-400 text-rose-800 dark:text-rose-200'
                               : 'bg-[#E6F9F6] dark:bg-teal-950/70 border-[#00A896] text-[#00897B] dark:text-[#00BFA6] shadow-2xs'
@@ -1936,19 +2021,19 @@ export function QuizView({
               </div>
 
               {/* Shuffled Chunk Bank (hidden after Check so feedback stays in viewport) */}
-              {!checked && (
+              {!isChecked && (
                 <div className="bg-white dark:bg-slate-800/90 border border-[#E2E8F0] dark:border-slate-700/80 rounded-2xl p-4 space-y-2 shadow-2xs">
                   <p className="text-xs font-bold text-slate-500 dark:text-slate-400">
                     Potongan Frasa
                   </p>
                   <div className="flex flex-wrap gap-2.5">
                     {currentQuestion.data.shuffledChunks.map((chunk) => {
-                      const isPlaced = selectedChunkIds.includes(chunk.id);
+                      const isPlaced = displayedChunkIds.includes(chunk.id);
                       return (
                         <button
                           key={chunk.id}
                           type="button"
-                          disabled={checked || isPlaced}
+                          disabled={isChecked || isPlaced}
                           onClick={() => handleToggleChunk(chunk.id)}
                           className={`min-h-[44px] px-4 py-2.5 rounded-xl border font-jp text-base font-bold tracking-wide transition-all active:scale-95 disabled:active:scale-100 ${
                             isPlaced
@@ -1967,36 +2052,36 @@ export function QuizView({
           )}
 
           {/* Feedback Setelah Periksa */}
-          {checked && lastRecord && (
+          {isChecked && currentRecord && (
             <div
               ref={feedbackRef}
               className={`rounded-2xl p-3.5 border space-y-2 ${
-                lastRecord.isCorrect
+                currentRecord.isCorrect
                   ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-200'
                   : 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-200'
               }`}
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  {lastRecord.isCorrect ? (
+                  {currentRecord.isCorrect ? (
                     <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   ) : (
                     <XCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0" />
                   )}
                   <p className="text-xs font-extrabold leading-snug">
-                    {lastRecord.isCorrect
-                      ? `Benar! +${lastRecord.earnedXp} XP`
+                    {currentRecord.isCorrect
+                      ? `Benar! +${currentRecord.earnedXp} XP`
                       : currentQuestion.kind === 'particle'
                         ? `Kurang tepat! Jawaban benar: ${currentQuestion.data.correctParticle}`
                         : currentQuestion.kind === 'sentence_order'
                           ? 'Kurang tepat!'
-                          : `Kurang tepat! Jawaban benar: ${lastRecord.correctLabel}`}
+                          : `Kurang tepat! Jawaban benar: ${currentRecord.correctLabel}`}
                   </p>
                 </div>
 
-                {lastRecord.audioText && (
+                {currentRecord.audioText && (
                   <SpeakButton
-                    text={lastRecord.audioText}
+                    text={currentRecord.audioText}
                     rate={progress.speechRate}
                     voiceURI={progress.preferredVoiceURI}
                     label="Dengar"
@@ -2045,9 +2130,9 @@ export function QuizView({
                     <p className="opacity-95">
                       Arti: {currentQuestion.data.meaning}
                     </p>
-                    {!lastRecord.isCorrect && (
+                    {!currentRecord.isCorrect && (
                       <p className="font-jp opacity-90">
-                        Jawabanmu: {lastRecord.chosenLabel}
+                        Jawabanmu: {currentRecord.chosenLabel}
                       </p>
                     )}
                   </div>
@@ -2091,40 +2176,20 @@ export function QuizView({
           )}
         </div>
 
-        {/* Fixed Bottom Footer */}
-        <footer className="fixed bottom-0 inset-x-0 md:left-64 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-[#E2E8F0] dark:border-slate-800 pb-[env(safe-area-inset-bottom)]">
-          <div className="max-w-2xl mx-auto px-4 md:px-8 py-3 flex items-center justify-between gap-2">
-            <span className="text-xs font-bold text-slate-600 dark:text-slate-300">
-              Soal {currentIndex + 1}/{questions.length}
-            </span>
-
-            <button
-              type="button"
-              onClick={() => setShowHint((v) => !v)}
-              className={`min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold border transition-colors ${
-                showHint
-                  ? 'bg-amber-100 border-amber-300 text-amber-800 dark:bg-amber-950/60 dark:border-amber-700 dark:text-amber-300'
-                  : 'bg-slate-50 border-[#E2E8F0] text-slate-600 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300'
-              }`}
-            >
-              <Lightbulb className="w-3.5 h-3.5 text-amber-500" />
-              <span>Petunjuk</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={!checked && !canCheckCurrentQuestion}
-              onClick={handleCheckOrNext}
-              className="min-h-[44px] px-7 py-2.5 rounded-full bg-[#00796B] hover:bg-[#00695C] text-white font-extrabold text-xs shadow-sm active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
-            >
-              {!checked
-                ? 'Periksa'
-                : currentIndex + 1 < questions.length
-                  ? 'Lanjut'
-                  : 'Selesai'}
-            </button>
-          </div>
-        </footer>
+        <QuizFooter
+          currentIndex={currentIndex}
+          highestIndex={highestIndex}
+          totalQuestions={questions.length}
+          isChecked={isChecked}
+          isReviewing={isReviewing}
+          canCheck={canCheckCurrentQuestion}
+          showHint={displayedShowHint}
+          onToggleHint={() => setShowHint((v) => !v)}
+          onPrev={() => navigateToQuestion(currentIndex - 1)}
+          onNext={() => navigateToQuestion(currentIndex + 1)}
+          onJumpToActive={() => navigateToQuestion(highestIndex)}
+          onCheckOrNext={handleCheckOrNext}
+        />
       </div>
     );
   }
@@ -2132,11 +2197,11 @@ export function QuizView({
   // =========================================================================
   // PHASE 3: LAYAR RINGKASAN HASIL QUIZ (SUMMARY)
   // =========================================================================
-  const totalCount = records.length;
-  const correctCount = records.filter((r) => r.isCorrect).length;
+  const totalCount = orderedRecords.length;
+  const correctCount = orderedRecords.filter((r) => r.isCorrect).length;
   const accuracy =
     totalCount > 0 ? Math.round((correctCount / totalCount) * 100) : 0;
-  const wrongRecords = records.filter((r) => !r.isCorrect);
+  const wrongRecords = orderedRecords.filter((r) => !r.isCorrect);
   const scoreMascot = getQuizScoreMascot(accuracy);
 
   const handleRetryWrongOnly = () => {

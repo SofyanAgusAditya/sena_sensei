@@ -141,6 +141,7 @@ export function App() {
   const [quizInitialMode, setQuizInitialMode] =
     useState<QuizSourceMode>('chapters');
   const [isQuizPlaying, setIsQuizPlaying] = useState(false);
+  const [isKanaQuizPlaying, setIsKanaQuizPlaying] = useState(false);
   const [scrollProfileToBackup, setScrollProfileToBackup] = useState(false);
   const [showSplash, setShowSplash] = useState(true);
   const pwaUpdate = usePwaUpdate();
@@ -510,6 +511,7 @@ export function App() {
               recordPracticeAnswer('kana', isCorrect, 0)
             }
             onOpenSubView={handleOpenSubView}
+            onQuizPlayingChange={setIsKanaQuizPlaying}
           />
         );
       case 'profile':
@@ -594,9 +596,11 @@ export function App() {
           </main>
         </div>
       </div>
-      {!(activeTab === 'quiz' && subView === null && isQuizPlaying) && (
-        <BottomNav activeTab={activeTab} onSelectTab={handleSelectTab} />
-      )}
+      {!(
+        subView === null &&
+        ((activeTab === 'quiz' && isQuizPlaying) ||
+          (activeTab === 'kana' && isKanaQuizPlaying))
+      ) && <BottomNav activeTab={activeTab} onSelectTab={handleSelectTab} />}
       {!showSplash && pwaUpdate.showPrompt && (
         <UpdatePromptModal
           isUpdating={pwaUpdate.isUpdating}

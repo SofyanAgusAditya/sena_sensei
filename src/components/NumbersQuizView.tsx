@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   CheckCircle2,
   Eye,
@@ -34,6 +34,8 @@ import {
   stopSpeech,
   subscribeJapaneseVoices,
 } from '../utils/speech';
+import { useQuizArrowNavigation } from '../hooks/useQuizArrowNavigation';
+import { QuizFooter, QuizReviewBadge } from './QuizNavControls';
 import { SenaMascot, getQuizScoreMascot } from './SenaMascot';
 import { SpeakButton } from './SpeakButton';
 
@@ -49,6 +51,7 @@ interface NumbersQuizViewProps {
 
 interface NumbersAnswerRecord {
   question: NumbersQuizQuestion;
+  selectedOptionId: string | null;
   chosenLabel: string;
   isCorrect: boolean;
   earnedXp: number;
@@ -72,16 +75,37 @@ export function NumbersQuizView({
   // Playing state
   const [questions, setQuestions] = useState<NumbersQuizQuestion[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [highestIndex, setHighestIndex] = useState(0);
   const [selectedOptionId, setSelectedOptionId] = useState<string | null>(null);
-  const [checked, setChecked] = useState(false);
   const [showHint, setShowHint] = useState(false);
   const [combo, setCombo] = useState(0);
   const [bestCombo, setBestCombo] = useState(0);
   const [sessionXp, setSessionXp] = useState(0);
-  const [records, setRecords] = useState<NumbersAnswerRecord[]>([]);
+  const [recordsByIndex, setRecordsByIndex] = useState<
+    Record<number, NumbersAnswerRecord>
+  >({});
   const [audioRatePlaying, setAudioRatePlaying] = useState<
     'normal' | 'slow' | null
   >(null);
+
+  const autoPlayedIndicesRef = useRef<Set<number>>(new Set());
+
+  const currentQuestion = questions[currentIndex];
+  const currentRecord = recordsByIndex[currentIndex];
+  const isChecked = Boolean(currentRecord);
+  const isReviewing = currentIndex < highestIndex && isChecked;
+  const displayedOptionId = currentRecord
+    ? currentRecord.selectedOptionId
+    : selectedOptionId;
+  const displayedShowHint = isReviewing ? false : showHint;
+
+  const orderedRecords = useMemo(
+    () =>
+      questions
+        .map((_, idx) => recordsByIndex[idx])
+        .filter((r): r is NumbersAnswerRecord => Boolean(r)),
+    [questions, recordsByIndex],
+  );
 
   const speechSupported = isSpeechSupported();
   const voiceState = useSyncExternalStore(
@@ -104,20 +128,21 @@ export function NumbersQuizView({
     };
   }, [onPhaseChange, phase]);
 
-  const currentQuestion = questions[currentIndex];
-
   useEffect(() => {
     if (
       phase !== 'playing' ||
       !currentQuestion ||
       currentQuestion.direction !== 'audio_to_visual' ||
-      checked
+      isChecked ||
+      isReviewing ||
+      autoPlayedIndicesRef.current.has(currentIndex)
     ) {
       return;
     }
     if (!speechSupported) return;
 
     const timer = window.setTimeout(() => {
+      autoPlayedIndicesRef.current.add(currentIndex);
       speakJapanese(currentQuestion.audioText, {
         rate: progress.speechRate,
         voiceURI: progress.preferredVoiceURI,
@@ -133,9 +158,10 @@ export function NumbersQuizView({
       setAudioRatePlaying(null);
     };
   }, [
-    checked,
     currentIndex,
     currentQuestion,
+    isChecked,
+    isReviewing,
     phase,
     progress.preferredVoiceURI,
     progress.speechRate,
@@ -157,6 +183,28 @@ export function NumbersQuizView({
     });
   };
 
+  const navigateToQuestion = (targetIndex: number) => {
+    if (
+      targetIndex < 0 ||
+      targetIndex > highestIndex ||
+      targetIndex === currentIndex
+    ) {
+      return;
+    }
+    stopSpeech();
+    setAudioRatePlaying(null);
+    setCurrentIndex(targetIndex);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  useQuizArrowNavigation({
+    enabled: phase === 'playing',
+    canGoPrev: currentIndex > 0,
+    canGoNext: currentIndex < highestIndex,
+    onPrev: () => navigateToQuestion(currentIndex - 1),
+    onNext: () => navigateToQuestion(currentIndex + 1),
+  });
+
   const startSession = (customQuestions?: NumbersQuizQuestion[]) => {
     const generated =
       customQuestions ??
@@ -171,13 +219,14 @@ export function NumbersQuizView({
     stopSpeech();
     setQuestions(generated);
     setCurrentIndex(0);
+    setHighestIndex(0);
     setSelectedOptionId(null);
-    setChecked(false);
     setShowHint(false);
     setCombo(0);
     setBestCombo(0);
     setSessionXp(0);
-    setRecords([]);
+    setRecordsByIndex({});
+    autoPlayedIndicesRef.current.clear();
     setAudioRatePlaying(null);
     setPhase('playing');
   };
@@ -196,8 +245,13 @@ export function NumbersQuizView({
   const handleCheckOrNext = () => {
     if (!currentQuestion) return;
 
-    if (!checked) {
-      if (!selectedOptionId) return;
+    if (isReviewing) {
+      navigateToQuestion(highestIndex);
+      return;
+    }
+
+    if (!isChecked) {
+      if (recordsByIndex[currentIndex] || !selectedOptionId) return;
       const chosenOpt = currentQuestion.options.find(
         (o) => o.id === selectedOptionId,
       );
@@ -209,16 +263,16 @@ export function NumbersQuizView({
       setCombo(nextCombo);
       setBestCombo((prev) => Math.max(prev, nextCombo));
       setSessionXp((prev) => prev + earnedXp);
-      setChecked(true);
-      setRecords((prev) => [
+      setRecordsByIndex((prev) => ({
         ...prev,
-        {
+        [currentIndex]: {
           question: currentQuestion,
+          selectedOptionId,
           chosenLabel: chosenOpt?.label ?? '',
           isCorrect,
           earnedXp,
         },
-      ]);
+      }));
       onRecordPracticeAnswer('numbers', isCorrect, earnedXp);
       return;
     }
@@ -226,10 +280,12 @@ export function NumbersQuizView({
     stopSpeech();
     setAudioRatePlaying(null);
     if (currentIndex + 1 < questions.length) {
-      setCurrentIndex((i) => i + 1);
+      const nextIndex = currentIndex + 1;
+      setCurrentIndex(nextIndex);
+      setHighestIndex((prev) => Math.max(prev, nextIndex));
       setSelectedOptionId(null);
-      setChecked(false);
       setShowHint(false);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } else {
       setPhase('summary');
     }
@@ -391,10 +447,10 @@ export function NumbersQuizView({
   // PLAYING PHASE
   // =========================================================================
   if (phase === 'playing' && currentQuestion) {
+    const answeredCount = Object.keys(recordsByIndex).length;
     const progressPercent = Math.round(
-      ((currentIndex + (checked ? 1 : 0)) / questions.length) * 100,
+      (answeredCount / questions.length) * 100,
     );
-    const lastRecord = checked ? records[records.length - 1] : undefined;
 
     return (
       <div className="max-w-2xl mx-auto pb-[calc(6rem+env(safe-area-inset-bottom))] space-y-5">
@@ -435,6 +491,8 @@ export function NumbersQuizView({
             <span className="text-xs font-extrabold">{progress.xp}</span>
           </div>
         </header>
+
+        {isReviewing && <QuizReviewBadge questionNumber={currentIndex + 1} />}
 
         {/* Prompt Card */}
         <section className="bg-white dark:bg-slate-800/90 border border-[#E2E8F0] dark:border-slate-700/80 rounded-2xl p-5 space-y-3 shadow-2xs">
@@ -505,7 +563,7 @@ export function NumbersQuizView({
             </div>
           )}
 
-          {showHint && (
+          {displayedShowHint && (
             <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 px-3 py-2 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200">
               <Lightbulb className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
               <span className="font-jp leading-relaxed">
@@ -518,14 +576,14 @@ export function NumbersQuizView({
         {/* 2x2 Options Grid */}
         <section className="grid grid-cols-2 gap-3 md:gap-4">
           {currentQuestion.options.map((opt) => {
-            const isSelected = selectedOptionId === opt.id;
+            const isSelected = displayedOptionId === opt.id;
             let cardClass =
               'bg-[#F8FAFC] dark:bg-slate-800/80 border-2 border-[#E2E8F0] dark:border-slate-700 text-slate-900 dark:text-slate-100 hover:border-teal-300';
 
-            if (!checked && isSelected) {
+            if (!isChecked && isSelected) {
               cardClass =
                 'bg-[#E6F9F6] dark:bg-teal-950/60 border-2 border-[#00A896] text-[#00897B] dark:text-[#00BFA6] shadow-xs';
-            } else if (checked) {
+            } else if (isChecked) {
               if (opt.isCorrect) {
                 cardClass =
                   'bg-emerald-50 dark:bg-emerald-950/60 border-2 border-emerald-500 text-emerald-700 dark:text-emerald-300';
@@ -542,8 +600,10 @@ export function NumbersQuizView({
               <button
                 key={opt.id}
                 type="button"
-                disabled={checked}
-                onClick={() => setSelectedOptionId(opt.id)}
+                disabled={isChecked}
+                onClick={() => {
+                  if (!isChecked) setSelectedOptionId(opt.id);
+                }}
                 className={`min-h-[88px] md:min-h-[104px] rounded-2xl p-3 flex flex-col items-center justify-center text-center gap-1 transition-all active:scale-[0.98] disabled:active:scale-100 ${cardClass}`}
               >
                 <span
@@ -568,15 +628,15 @@ export function NumbersQuizView({
         </section>
 
         {/* Feedback */}
-        {checked && lastRecord && (
+        {isChecked && currentRecord && (
           <div
             className={`rounded-2xl p-3.5 border flex items-start gap-2.5 ${
-              lastRecord.isCorrect
+              currentRecord.isCorrect
                 ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-200'
                 : 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-200'
             }`}
           >
-            {lastRecord.isCorrect ? (
+            {currentRecord.isCorrect ? (
               <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
             ) : (
               <XCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
@@ -584,8 +644,8 @@ export function NumbersQuizView({
 
             <div className="flex-1 space-y-1 text-xs min-w-0">
               <p className="font-extrabold">
-                {lastRecord.isCorrect
-                  ? `Benar! +${lastRecord.earnedXp} XP`
+                {currentRecord.isCorrect
+                  ? `Benar! +${currentRecord.earnedXp} XP`
                   : `Kurang tepat! Jawaban benar: ${
                       currentQuestion.direction === 'visual_to_kana'
                         ? currentQuestion.entry.kana
@@ -606,40 +666,20 @@ export function NumbersQuizView({
           </div>
         )}
 
-        {/* Fixed Bottom Footer */}
-        <footer className="fixed bottom-0 inset-x-0 md:left-64 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-[#E2E8F0] dark:border-slate-800 pb-[env(safe-area-inset-bottom)]">
-          <div className="max-w-2xl mx-auto px-4 md:px-8 py-3 flex items-center justify-between gap-2">
-            <span className="text-xs font-bold text-slate-600 dark:text-slate-300">
-              Soal {currentIndex + 1}/{questions.length}
-            </span>
-
-            <button
-              type="button"
-              onClick={() => setShowHint((v) => !v)}
-              className={`min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold border transition-colors ${
-                showHint
-                  ? 'bg-amber-100 border-amber-300 text-amber-800 dark:bg-amber-950/60 dark:border-amber-700 dark:text-amber-300'
-                  : 'bg-slate-50 border-[#E2E8F0] text-slate-600 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300'
-              }`}
-            >
-              <Lightbulb className="w-3.5 h-3.5 text-amber-500" />
-              <span>Petunjuk</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={!checked && !selectedOptionId}
-              onClick={handleCheckOrNext}
-              className="min-h-[44px] px-7 py-2.5 rounded-full bg-[#00796B] hover:bg-[#00695C] text-white font-extrabold text-xs shadow-sm active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
-            >
-              {!checked
-                ? 'Periksa'
-                : currentIndex + 1 < questions.length
-                  ? 'Lanjut'
-                  : 'Selesai'}
-            </button>
-          </div>
-        </footer>
+        <QuizFooter
+          currentIndex={currentIndex}
+          highestIndex={highestIndex}
+          totalQuestions={questions.length}
+          isChecked={isChecked}
+          isReviewing={isReviewing}
+          canCheck={Boolean(selectedOptionId)}
+          showHint={displayedShowHint}
+          onToggleHint={() => setShowHint((v) => !v)}
+          onPrev={() => navigateToQuestion(currentIndex - 1)}
+          onNext={() => navigateToQuestion(currentIndex + 1)}
+          onJumpToActive={() => navigateToQuestion(highestIndex)}
+          onCheckOrNext={handleCheckOrNext}
+        />
       </div>
     );
   }
@@ -647,11 +687,11 @@ export function NumbersQuizView({
   // =========================================================================
   // SUMMARY PHASE
   // =========================================================================
-  const totalCount = records.length;
-  const correctCount = records.filter((r) => r.isCorrect).length;
+  const totalCount = orderedRecords.length;
+  const correctCount = orderedRecords.filter((r) => r.isCorrect).length;
   const accuracy =
     totalCount > 0 ? Math.round((correctCount / totalCount) * 100) : 0;
-  const wrongRecords = records.filter((r) => !r.isCorrect);
+  const wrongRecords = orderedRecords.filter((r) => !r.isCorrect);
   const scoreMascot = getQuizScoreMascot(accuracy);
 
   const handleRetryWrong = () => {
