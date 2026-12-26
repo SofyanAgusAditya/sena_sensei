@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -7,14 +14,21 @@ import {
   EyeOff,
   Lightbulb,
   PenTool,
+  Play,
   Plus,
   Search,
+  Square,
   Trash2,
   Undo2,
   X,
 } from 'lucide-react';
 import { makeSrsKey } from '../services/srsService';
 import type { KanjiItem, KanjiLevel, SrsStoreMap } from '../types/learning';
+import {
+  getCachedKanjiStrokes,
+  loadKanjiStrokes,
+  type KanjiStrokeMap,
+} from '../utils/kanjiStrokesLoader';
 import { SenaMascot } from './SenaMascot';
 import { SpeakButton } from './SpeakButton';
 
@@ -37,13 +51,78 @@ const PAGE_SIZE = 60;
 type CanvasPoint = { x: number; y: number };
 type CanvasStroke = CanvasPoint[];
 
+interface StrokeMetric {
+  length: number;
+  startX: number;
+  startY: number;
+  arrowX: number;
+  arrowY: number;
+  arrowAngle: number;
+  labelX: number;
+  labelY: number;
+}
+
+function getCanvasInkColor(): string {
+  if (typeof document !== 'undefined' && document.documentElement.classList.contains('dark')) {
+    return '#F8FAFC';
+  }
+  return '#0F172A';
+}
+
+function clampGuideCoord(val: number): number {
+  return Math.max(5.5, Math.min(103.5, val));
+}
+
 function KanjiWritingCanvas({ character }: { character: string }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const strokesRef = useRef<CanvasStroke[]>([]);
   const isDrawingRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
+  const hasPointerCaptureRef = useRef(false);
+  const strokePathRefs = useRef<(SVGPathElement | null)[]>([]);
+  const activeAnimPathRef = useRef<SVGPathElement | null>(null);
+  const activeTipRef = useRef<SVGCircleElement | null>(null);
+
   const [showGuide, setShowGuide] = useState(true);
   const [strokeCount, setStrokeCount] = useState(0);
+  const [strokeMap, setStrokeMap] = useState<KanjiStrokeMap | null>(
+    () => getCachedKanjiStrokes(),
+  );
+  const [isStrokeDataLoaded, setIsStrokeDataLoaded] = useState(
+    () => getCachedKanjiStrokes() !== null,
+  );
+  const [strokeMetrics, setStrokeMetrics] = useState<StrokeMetric[]>([]);
+  const [isAnimating, setIsAnimating] = useState(false);
+  const [animStrokeIndex, setAnimStrokeIndex] = useState(-1);
+
+  useEffect(() => {
+    const cached = getCachedKanjiStrokes();
+    if (cached) {
+      setStrokeMap(cached);
+      setIsStrokeDataLoaded(true);
+      return;
+    }
+
+    let cancelled = false;
+    loadKanjiStrokes()
+      .then((map) => {
+        if (cancelled) return;
+        setStrokeMap(map);
+        setIsStrokeDataLoaded(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setIsStrokeDataLoaded(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const strokePaths = strokeMap?.[character];
+  const hasStrokeData = Boolean(strokePaths && strokePaths.length > 0);
+  const isDense = (strokePaths?.length ?? 0) > 12;
 
   const redrawCanvas = useCallback(() => {
     const canvas = canvasRef.current;
@@ -63,14 +142,15 @@ function KanjiWritingCanvas({ character }: { character: string }) {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const inkColor = getCanvasInkColor();
     const brushWidth = Math.max(6, Math.round((rect.width / 280) * 8));
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, rect.width, rect.height);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.lineWidth = brushWidth;
-    ctx.strokeStyle = '#0F172A';
-    ctx.fillStyle = '#0F172A';
+    ctx.strokeStyle = inkColor;
+    ctx.fillStyle = inkColor;
 
     for (const stroke of strokesRef.current) {
       if (stroke.length === 0) continue;
@@ -108,6 +188,17 @@ function KanjiWritingCanvas({ character }: { character: string }) {
       observer.observe(canvas);
     }
 
+    let themeObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined') {
+      themeObserver = new MutationObserver(() => {
+        redrawCanvas();
+      });
+      themeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class'],
+      });
+    }
+
     const handleResize = () => {
       redrawCanvas();
     };
@@ -118,6 +209,7 @@ function KanjiWritingCanvas({ character }: { character: string }) {
 
     return () => {
       observer?.disconnect();
+      themeObserver?.disconnect();
       window.removeEventListener('resize', handleResize);
       visualViewport?.removeEventListener('resize', handleResize);
     };
@@ -127,9 +219,194 @@ function KanjiWritingCanvas({ character }: { character: string }) {
     strokesRef.current = [];
     isDrawingRef.current = false;
     activePointerIdRef.current = null;
+    hasPointerCaptureRef.current = false;
     setStrokeCount(0);
+    setIsAnimating(false);
+    setAnimStrokeIndex(-1);
     redrawCanvas();
   }, [character, redrawCanvas]);
+
+  useLayoutEffect(() => {
+    if (!strokePaths || strokePaths.length === 0) {
+      strokePathRefs.current = [];
+      setStrokeMetrics([]);
+      return;
+    }
+
+    const count = strokePaths.length;
+    strokePathRefs.current.length = count;
+    const dense = count > 12;
+    const backOffset = dense ? 3.8 : 4.4;
+    const minDist = dense ? 6.6 : 7.6;
+
+    const computed: StrokeMetric[] = [];
+    for (let idx = 0; idx < count; idx++) {
+      const pathEl = strokePathRefs.current[idx];
+      if (!pathEl) {
+        computed.push({
+          length: 1,
+          startX: 54.5,
+          startY: 54.5,
+          arrowX: 54.5,
+          arrowY: 54.5,
+          arrowAngle: 0,
+          labelX: 54.5,
+          labelY: 54.5,
+        });
+        continue;
+      }
+
+      const length = Math.max(0.1, pathEl.getTotalLength());
+      const startPt = pathEl.getPointAtLength(0);
+      const endPt = pathEl.getPointAtLength(length);
+
+      const arrowDist = length < 6 ? length * 0.55 : Math.min(length * 0.35, 4.5);
+      const arrowPt = pathEl.getPointAtLength(arrowDist);
+      const p0 = pathEl.getPointAtLength(Math.max(0, arrowDist - 1.5));
+      const p1 = pathEl.getPointAtLength(Math.min(length, arrowDist + 1.5));
+
+      let tanDx = p1.x - p0.x;
+      let tanDy = p1.y - p0.y;
+      if (Math.hypot(tanDx, tanDy) < 0.01) {
+        tanDx = endPt.x - startPt.x;
+        tanDy = endPt.y - startPt.y;
+      }
+      const arrowAngle =
+        Math.hypot(tanDx, tanDy) >= 0.01
+          ? (Math.atan2(tanDy, tanDx) * 180) / Math.PI
+          : 0;
+
+      const initDist = Math.min(length, Math.max(1, Math.min(5, length * 0.4)));
+      const initPt = pathEl.getPointAtLength(initDist);
+      let initDx = initPt.x - startPt.x;
+      let initDy = initPt.y - startPt.y;
+      if (Math.hypot(initDx, initDy) < 0.01) {
+        initDx = tanDx;
+        initDy = tanDy;
+      }
+      const initRad =
+        Math.hypot(initDx, initDy) >= 0.01 ? Math.atan2(initDy, initDx) : 0;
+
+      computed.push({
+        length,
+        startX: startPt.x,
+        startY: startPt.y,
+        arrowX: arrowPt.x,
+        arrowY: arrowPt.y,
+        arrowAngle,
+        labelX: clampGuideCoord(startPt.x - Math.cos(initRad) * backOffset),
+        labelY: clampGuideCoord(startPt.y - Math.sin(initRad) * backOffset),
+      });
+    }
+
+    // Light collision avoidance so adjacent stroke numbers remain legible
+    for (let iter = 0; iter < 12; iter++) {
+      for (let i = 0; i < computed.length; i++) {
+        for (let j = i + 1; j < computed.length; j++) {
+          const dx = computed[j].labelX - computed[i].labelX;
+          const dy = computed[j].labelY - computed[i].labelY;
+          const dist = Math.hypot(dx, dy);
+          if (dist < minDist) {
+            const push = (minDist - dist) / 2;
+            const angle = dist < 0.01 ? i * 1.7 : Math.atan2(dy, dx);
+            const ux = Math.cos(angle) * push;
+            const uy = Math.sin(angle) * push;
+            computed[i].labelX = clampGuideCoord(computed[i].labelX - ux);
+            computed[i].labelY = clampGuideCoord(computed[i].labelY - uy);
+            computed[j].labelX = clampGuideCoord(computed[j].labelX + ux);
+            computed[j].labelY = clampGuideCoord(computed[j].labelY + uy);
+          }
+        }
+      }
+
+      for (let i = 0; i < computed.length; i++) {
+        const dx = computed[i].labelX - computed[i].arrowX;
+        const dy = computed[i].labelY - computed[i].arrowY;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 4.5) {
+          const push = 4.5 - dist;
+          const fallbackRad = ((computed[i].arrowAngle + 180) * Math.PI) / 180;
+          const angle = dist < 0.01 ? fallbackRad : Math.atan2(dy, dx);
+          computed[i].labelX = clampGuideCoord(
+            computed[i].labelX + Math.cos(angle) * push,
+          );
+          computed[i].labelY = clampGuideCoord(
+            computed[i].labelY + Math.sin(angle) * push,
+          );
+        }
+      }
+    }
+
+    setStrokeMetrics(computed);
+  }, [strokePaths]);
+
+  useEffect(() => {
+    if (!isAnimating || !strokePaths || strokePaths.length === 0) return;
+    if (animStrokeIndex < 0) return;
+
+    if (animStrokeIndex >= strokePaths.length) {
+      const endTimer = window.setTimeout(() => {
+        setIsAnimating(false);
+        setAnimStrokeIndex(-1);
+      }, 650);
+      return () => {
+        window.clearTimeout(endTimer);
+      };
+    }
+
+    const metric = strokeMetrics[animStrokeIndex];
+    const baseEl = strokePathRefs.current[animStrokeIndex];
+    if (!metric || !baseEl) return;
+
+    const duration = Math.max(260, Math.min(720, metric.length * 7.5));
+    const pauseMs = 150;
+    let startTime: number | null = null;
+    let rafId: number | null = null;
+    let nextTimer: number | null = null;
+    let cancelled = false;
+
+    const step = (now: number) => {
+      if (cancelled) return;
+      if (startTime === null) {
+        startTime = now;
+      }
+
+      const progress = Math.min(1, (now - startTime) / duration);
+      const eased = 1 - Math.pow(1 - progress, 2.2);
+
+      if (activeAnimPathRef.current) {
+        activeAnimPathRef.current.style.strokeDashoffset = String(
+          metric.length * (1 - eased),
+        );
+      }
+
+      if (activeTipRef.current) {
+        const pt = baseEl.getPointAtLength(metric.length * eased);
+        activeTipRef.current.setAttribute('cx', String(pt.x));
+        activeTipRef.current.setAttribute('cy', String(pt.y));
+      }
+
+      if (progress < 1) {
+        rafId = window.requestAnimationFrame(step);
+      } else {
+        nextTimer = window.setTimeout(() => {
+          setAnimStrokeIndex((idx) => idx + 1);
+        }, pauseMs);
+      }
+    };
+
+    rafId = window.requestAnimationFrame(step);
+
+    return () => {
+      cancelled = true;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      if (nextTimer !== null) {
+        window.clearTimeout(nextTimer);
+      }
+    };
+  }, [isAnimating, animStrokeIndex, strokeMetrics, strokePaths]);
 
   const getNormalizedPoint = (
     e: React.PointerEvent<HTMLCanvasElement>,
@@ -147,15 +424,18 @@ function KanjiWritingCanvas({ character }: { character: string }) {
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
+    let captured = false;
     try {
       canvas.setPointerCapture(e.pointerId);
+      captured = true;
     } catch {
-      // Ignore if pointer capture is unsupported
+      captured = false;
     }
 
     const point = getNormalizedPoint(e, rect);
     isDrawingRef.current = true;
     activePointerIdRef.current = e.pointerId;
+    hasPointerCaptureRef.current = captured;
     strokesRef.current.push([point]);
     setStrokeCount(strokesRef.current.length);
 
@@ -172,7 +452,7 @@ function KanjiWritingCanvas({ character }: { character: string }) {
     if (ctx) {
       const brushWidth = Math.max(6, Math.round((rect.width / 280) * 8));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.fillStyle = '#0F172A';
+      ctx.fillStyle = getCanvasInkColor();
       ctx.beginPath();
       ctx.arc(
         point.x * rect.width,
@@ -214,7 +494,7 @@ function KanjiWritingCanvas({ character }: { character: string }) {
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.lineWidth = brushWidth;
-    ctx.strokeStyle = '#0F172A';
+    ctx.strokeStyle = getCanvasInkColor();
     ctx.beginPath();
     ctx.moveTo(prevPoint.x * rect.width, prevPoint.y * rect.height);
     ctx.lineTo(point.x * rect.width, point.y * rect.height);
@@ -227,10 +507,22 @@ function KanjiWritingCanvas({ character }: { character: string }) {
     }
     isDrawingRef.current = false;
     activePointerIdRef.current = null;
-    try {
-      canvasRef.current?.releasePointerCapture(e.pointerId);
-    } catch {
-      // Ignore if pointer capture already released
+    if (hasPointerCaptureRef.current) {
+      try {
+        canvasRef.current?.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture already released
+      }
+    }
+    hasPointerCaptureRef.current = false;
+  };
+
+  const handlePointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isDrawingRef.current || activePointerIdRef.current !== e.pointerId) {
+      return;
+    }
+    if (!hasPointerCaptureRef.current) {
+      stopDrawing(e);
     }
   };
 
@@ -245,9 +537,85 @@ function KanjiWritingCanvas({ character }: { character: string }) {
     strokesRef.current = [];
     isDrawingRef.current = false;
     activePointerIdRef.current = null;
+    hasPointerCaptureRef.current = false;
     setStrokeCount(0);
     redrawCanvas();
   };
+
+  const handleToggleAnimation = () => {
+    if (!hasStrokeData || strokeMetrics.length === 0) return;
+    if (isAnimating) {
+      setIsAnimating(false);
+      setAnimStrokeIndex(-1);
+      return;
+    }
+    setAnimStrokeIndex(0);
+    setIsAnimating(true);
+  };
+
+  const metricsReady =
+    hasStrokeData &&
+    strokePaths !== undefined &&
+    strokeMetrics.length === strokePaths.length;
+
+  const badgeRadius = isDense ? 3.2 : 3.7;
+  const arrowScale = isDense ? 0.85 : 1;
+
+  const renderBadge = (
+    idx: number,
+    metric: StrokeMetric,
+    variant: 'teal' | 'orange',
+    keyPrefix: string,
+  ) => {
+    const num = idx + 1;
+    const fontSize =
+      num >= 10 ? (isDense ? 3.5 : 4.0) : isDense ? 4.3 : 4.8;
+    const circleClass =
+      variant === 'orange'
+        ? 'fill-[#F97316] dark:fill-[#FB923C] stroke-white dark:stroke-slate-900'
+        : 'fill-[#00897B] dark:fill-[#00BFA6] stroke-white dark:stroke-slate-900';
+
+    return (
+      <g
+        key={`${keyPrefix}-badge-${idx}`}
+        transform={`translate(${metric.labelX}, ${metric.labelY})`}
+      >
+        <circle r={badgeRadius} className={circleClass} strokeWidth={0.85} />
+        <text
+          textAnchor="middle"
+          dominantBaseline="central"
+          fontWeight={800}
+          fontSize={fontSize}
+          className="fill-white dark:fill-slate-950"
+        >
+          {num}
+        </text>
+      </g>
+    );
+  };
+
+  const renderArrow = (idx: number, metric: StrokeMetric, keyPrefix: string) => (
+    <g
+      key={`${keyPrefix}-arrow-${idx}`}
+      transform={`translate(${metric.arrowX}, ${metric.arrowY}) rotate(${metric.arrowAngle}) scale(${arrowScale})`}
+    >
+      <path
+        d="M -2.2,-1.65 L 2.2,0 L -2.2,1.65 L -1.1,0 Z"
+        className="fill-[#F97316] dark:fill-[#FB923C] stroke-white dark:stroke-slate-900"
+        strokeWidth={0.55}
+        strokeLinejoin="round"
+      />
+    </g>
+  );
+
+  const activeAnimMetric =
+    isAnimating &&
+    metricsReady &&
+    animStrokeIndex >= 0 &&
+    strokePaths &&
+    animStrokeIndex < strokePaths.length
+      ? strokeMetrics[animStrokeIndex]
+      : null;
 
   return (
     <section className="bg-white dark:bg-slate-800/90 border border-[#E2E8F0] dark:border-slate-700/80 rounded-2xl p-4 space-y-3 shadow-2xs">
@@ -258,13 +626,24 @@ function KanjiWritingCanvas({ character }: { character: string }) {
             Kanvas Latihan Menulis
           </h3>
         </div>
-        <span className="text-[11px] font-medium text-slate-400">
-          {strokeCount > 0 ? `${strokeCount} goresan` : 'Gunakan jari atau mouse'}
-        </span>
+        {isAnimating && strokePaths ? (
+          <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-orange-100 dark:bg-orange-950/60 text-[#EA580C] dark:text-[#FB923C]">
+            Goresan {Math.min(animStrokeIndex + 1, strokePaths.length)} /{' '}
+            {strokePaths.length}
+          </span>
+        ) : (
+          <span className="text-[11px] font-medium text-slate-400 dark:text-slate-400">
+            {strokeCount > 0
+              ? `${strokeCount}${hasStrokeData && strokePaths ? ` / ${strokePaths.length}` : ''} goresan`
+              : hasStrokeData && strokePaths
+                ? `${strokePaths.length} goresan`
+                : 'Gunakan jari atau mouse'}
+          </span>
+        )}
       </div>
 
       {/* Centered Square Canvas Box */}
-      <div className="relative w-full max-w-[280px] sm:max-w-[300px] aspect-square mx-auto rounded-2xl border-2 border-[#E2E8F0] dark:border-slate-600 bg-white overflow-hidden shadow-inner">
+      <div className="relative w-full max-w-[280px] sm:max-w-[300px] aspect-square mx-auto rounded-2xl border-2 border-[#E2E8F0] dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden shadow-inner">
         <svg
           aria-hidden="true"
           viewBox="0 0 100 100"
@@ -275,7 +654,7 @@ function KanjiWritingCanvas({ character }: { character: string }) {
             y1="0"
             x2="50"
             y2="100"
-            stroke="#CBD5E1"
+            className="stroke-slate-300 dark:stroke-slate-700"
             strokeWidth="0.8"
             strokeDasharray="3 3"
           />
@@ -284,7 +663,7 @@ function KanjiWritingCanvas({ character }: { character: string }) {
             y1="50"
             x2="100"
             y2="50"
-            stroke="#CBD5E1"
+            className="stroke-slate-300 dark:stroke-slate-700"
             strokeWidth="0.8"
             strokeDasharray="3 3"
           />
@@ -293,7 +672,7 @@ function KanjiWritingCanvas({ character }: { character: string }) {
             y1="0"
             x2="100"
             y2="100"
-            stroke="#E2E8F0"
+            className="stroke-slate-200 dark:stroke-slate-800"
             strokeWidth="0.5"
             strokeDasharray="3 3"
           />
@@ -302,18 +681,114 @@ function KanjiWritingCanvas({ character }: { character: string }) {
             y1="0"
             x2="0"
             y2="100"
-            stroke="#E2E8F0"
+            className="stroke-slate-200 dark:stroke-slate-800"
             strokeWidth="0.5"
             strokeDasharray="3 3"
           />
         </svg>
 
-        {showGuide && (
+        {hasStrokeData && strokePaths && (
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 109 109"
+            className="pointer-events-none select-none absolute inset-0 w-full h-full"
+          >
+            {/* Base KanjiVG strokes (always mounted so path lengths can be measured) */}
+            <g opacity={isAnimating || showGuide ? 1 : 0}>
+              {strokePaths.map((d, idx) => (
+                <path
+                  key={`base-${idx}`}
+                  ref={(el) => {
+                    strokePathRefs.current[idx] = el;
+                  }}
+                  d={d}
+                  fill="none"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={isAnimating ? 4.2 : 4.5}
+                  className={
+                    isAnimating
+                      ? 'stroke-slate-200/75 dark:stroke-slate-800/85'
+                      : 'stroke-slate-300/85 dark:stroke-slate-600/80'
+                  }
+                />
+              ))}
+            </g>
+
+            {/* Static directional arrows & order badges */}
+            {showGuide && !isAnimating && metricsReady && (
+              <g>
+                {strokeMetrics.map((m, idx) => renderArrow(idx, m, 'static'))}
+                {strokeMetrics.map((m, idx) =>
+                  renderBadge(idx, m, 'teal', 'static'),
+                )}
+              </g>
+            )}
+
+            {/* Stroke-by-stroke animation layer */}
+            {isAnimating && metricsReady && (
+              <g>
+                {strokePaths.map((d, idx) =>
+                  idx < animStrokeIndex ? (
+                    <path
+                      key={`anim-done-${idx}`}
+                      d={d}
+                      fill="none"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={4.8}
+                      className="stroke-[#00897B]/85 dark:stroke-[#2DD4BF]/85"
+                    />
+                  ) : null,
+                )}
+
+                {strokeMetrics.map((m, idx) =>
+                  idx < animStrokeIndex
+                    ? renderBadge(idx, m, 'teal', 'anim-done')
+                    : null,
+                )}
+
+                {activeAnimMetric && (
+                  <g key={`anim-active-${animStrokeIndex}`}>
+                    <path
+                      ref={activeAnimPathRef}
+                      d={strokePaths[animStrokeIndex]}
+                      fill="none"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeWidth={5.4}
+                      strokeDasharray={activeAnimMetric.length}
+                      strokeDashoffset={activeAnimMetric.length}
+                      className="stroke-[#F97316] dark:stroke-[#FB923C]"
+                    />
+                    {renderArrow(animStrokeIndex, activeAnimMetric, 'anim-active')}
+                    {renderBadge(
+                      animStrokeIndex,
+                      activeAnimMetric,
+                      'orange',
+                      'anim-active',
+                    )}
+                    <circle
+                      ref={activeTipRef}
+                      cx={activeAnimMetric.startX}
+                      cy={activeAnimMetric.startY}
+                      r={3.1}
+                      className="fill-[#EA580C] dark:fill-[#FDBA74] stroke-white dark:stroke-slate-900"
+                      strokeWidth={0.9}
+                    />
+                  </g>
+                )}
+              </g>
+            )}
+          </svg>
+        )}
+
+        {showGuide && isStrokeDataLoaded && !hasStrokeData && (
           <div
             aria-hidden="true"
             className="pointer-events-none select-none absolute inset-0 flex items-center justify-center"
           >
-            <span className="font-jp text-[185px] font-medium leading-none text-slate-300/50">
+            <span className="font-jp text-[185px] font-medium leading-none text-slate-300/50 dark:text-slate-600/45">
               {character}
             </span>
           </div>
@@ -324,20 +799,59 @@ function KanjiWritingCanvas({ character }: { character: string }) {
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={stopDrawing}
-          onPointerLeave={stopDrawing}
+          onPointerLeave={handlePointerLeave}
           onPointerCancel={stopDrawing}
           className="relative z-10 w-full h-full touch-none cursor-crosshair block"
         />
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+      <div className="space-y-2 pt-1">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={handleToggleAnimation}
+            disabled={!metricsReady}
+            aria-pressed={isAnimating}
+            className={`min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold text-white shadow-xs active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed transition-all ${
+              isAnimating
+                ? 'bg-linear-to-r from-[#F97316] to-[#EA580C]'
+                : 'bg-linear-to-r from-[#00BFA6] to-[#00897B] hover:brightness-105'
+            }`}
+          >
+            {isAnimating ? (
+              <Square className="w-3.5 h-3.5 fill-current" />
+            ) : (
+              <Play className="w-3.5 h-3.5 fill-current" />
+            )}
+            <span>{isAnimating ? 'Hentikan' : 'Putar Animasi'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowGuide((v) => !v)}
+            aria-pressed={showGuide}
+            className={`min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-all active:scale-95 ${
+              showGuide
+                ? 'bg-[#E6F9F6] dark:bg-teal-950/60 border-[#00A896] text-[#00897B] dark:text-[#00BFA6]'
+                : 'bg-white dark:bg-slate-800 border-[#E2E8F0] dark:border-slate-700 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {showGuide ? (
+              <Eye className="w-3.5 h-3.5" />
+            ) : (
+              <EyeOff className="w-3.5 h-3.5" />
+            )}
+            <span>{showGuide ? 'Sembunyikan Panduan' : 'Tampilkan Panduan'}</span>
+          </button>
+        </div>
+
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={handleUndo}
             disabled={strokeCount === 0}
             aria-label="Urungkan goresan terakhir"
-            className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-100 text-xs font-bold hover:bg-slate-200 dark:hover:bg-slate-600 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+            className="min-h-[44px] flex-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-100 text-xs font-bold hover:bg-slate-200 dark:hover:bg-slate-600 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
           >
             <Undo2 className="w-3.5 h-3.5" />
             <span>Undo</span>
@@ -347,30 +861,12 @@ function KanjiWritingCanvas({ character }: { character: string }) {
             type="button"
             onClick={handleClear}
             disabled={strokeCount === 0}
-            className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-100 text-xs font-bold hover:bg-slate-200 dark:hover:bg-slate-600 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+            className="min-h-[44px] flex-1 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-100 text-xs font-bold hover:bg-slate-200 dark:hover:bg-slate-600 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
           >
             <Eraser className="w-3.5 h-3.5" />
             <span>Bersihkan</span>
           </button>
         </div>
-
-        <button
-          type="button"
-          onClick={() => setShowGuide((v) => !v)}
-          aria-pressed={showGuide}
-          className={`min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-all active:scale-95 ${
-            showGuide
-              ? 'bg-[#E6F9F6] dark:bg-teal-950/60 border-[#00A896] text-[#00897B] dark:text-[#00BFA6]'
-              : 'bg-white dark:bg-slate-800 border-[#E2E8F0] dark:border-slate-700 text-slate-600 dark:text-slate-300'
-          }`}
-        >
-          {showGuide ? (
-            <Eye className="w-3.5 h-3.5" />
-          ) : (
-            <EyeOff className="w-3.5 h-3.5" />
-          )}
-          <span>{showGuide ? 'Sembunyikan Panduan' : 'Tampilkan Panduan'}</span>
-        </button>
       </div>
     </section>
   );
@@ -826,7 +1322,7 @@ export function KanjiView({
                   key={lvl.id}
                   type="button"
                   onClick={() => handleSelectLevel(lvl.id)}
-                  className={`py-2 px-1.5 rounded-xl text-[11px] font-bold border transition-all ${
+                  className={`min-h-[44px] py-2 px-1.5 rounded-xl text-[11px] font-bold border transition-all ${
                     active
                       ? 'bg-linear-to-r from-[#00BFA6] to-[#00897B] text-white border-transparent shadow-xs'
                       : 'bg-white dark:bg-slate-800 border-[#E2E8F0] dark:border-slate-700 text-slate-600 dark:text-slate-300'
@@ -850,16 +1346,18 @@ export function KanjiView({
                 setVisibleLimit(PAGE_SIZE);
               }}
               placeholder="Cari huruf kanji, arti, onyomi/kunyomi..."
-              className="w-full pl-10 pr-10 py-2.5 rounded-2xl bg-white dark:bg-slate-800 border border-[#E2E8F0] dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#00BFA6]/50 focus:border-[#00BFA6]"
+              className="w-full pl-10 pr-12 py-2.5 rounded-2xl bg-white dark:bg-slate-800 border border-[#E2E8F0] dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#00BFA6]/50 focus:border-[#00BFA6]"
             />
             {query && (
               <button
                 type="button"
                 onClick={() => setQuery('')}
                 aria-label="Hapus pencarian"
-                className="absolute right-3 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-500 flex items-center justify-center"
+                className="absolute right-1 top-1/2 -translate-y-1/2 w-11 h-11 min-w-[44px] min-h-[44px] flex items-center justify-center"
               >
-                <X className="w-3.5 h-3.5" />
+                <span className="w-6 h-6 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-500 flex items-center justify-center">
+                  <X className="w-3.5 h-3.5" />
+                </span>
               </button>
             )}
           </div>
@@ -977,7 +1475,7 @@ export function KanjiView({
                 type="button"
                 onClick={() => setShowAddModal(false)}
                 aria-label="Tutup modal"
-                className="w-8 h-8 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 flex items-center justify-center"
+                className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
               </button>

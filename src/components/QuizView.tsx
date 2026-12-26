@@ -13,6 +13,7 @@ import {
   Keyboard,
   Lightbulb,
   ListChecks,
+  PenTool,
   Puzzle,
   Repeat,
   RotateCcw,
@@ -77,6 +78,7 @@ import {
 import { useQuizArrowNavigation } from '../hooks/useQuizArrowNavigation';
 import { getNewCardsIntroducedToday } from '../utils/storage';
 import { ConjugationQuizView } from './ConjugationQuizView';
+import { KanjiWritingQuizView } from './KanjiWritingQuizView';
 import { NumbersQuizView } from './NumbersQuizView';
 import { QuizFooter, QuizReviewBadge } from './QuizNavControls';
 import { SenaMascot, getQuizScoreMascot } from './SenaMascot';
@@ -175,6 +177,13 @@ const QUIZ_MODE_OPTIONS: {
     label: 'Angka & Waktu',
     subtitle: 'Tanggal, jam & satuan',
     icon: Clock,
+  },
+  {
+    id: 'kanji_writing',
+    label: 'Tulis Kanji',
+    subtitle: 'Tulis goresan ala Ringotan',
+    icon: PenTool,
+    spanFullMobile: true,
   },
 ];
 
@@ -439,6 +448,7 @@ export function QuizView({
         });
       case 'conjugation':
       case 'numbers':
+      case 'kanji_writing':
         return 0;
     }
   }, [
@@ -568,6 +578,7 @@ export function QuizView({
           break;
         case 'conjugation':
         case 'numbers':
+        case 'kanji_writing':
           break;
       }
     }
@@ -809,7 +820,9 @@ export function QuizView({
   // =========================================================================
   if (phase === 'setup') {
     const showOuterSetupChrome = !(
-      (quizMode === 'conjugation' || quizMode === 'numbers') &&
+      (quizMode === 'conjugation' ||
+        quizMode === 'numbers' ||
+        quizMode === 'kanji_writing') &&
       subModePhase !== 'setup'
     );
 
@@ -825,7 +838,13 @@ export function QuizView({
           : selectedChapters.length > 0);
 
     return (
-      <div className="max-w-2xl mx-auto space-y-5">
+      <div
+        className={`${
+          quizMode === 'kanji_writing' && subModePhase === 'playing'
+            ? 'max-w-4xl'
+            : 'max-w-2xl'
+        } mx-auto space-y-5`}
+      >
         {showOuterSetupChrome && (
           <>
             <header className="flex items-center justify-between gap-2">
@@ -944,6 +963,15 @@ export function QuizView({
             onRecordPracticeAnswer={onRecordPracticeAnswer}
             onPhaseChange={setSubModePhase}
           />
+        ) : quizMode === 'kanji_writing' ? (
+          <KanjiWritingQuizView
+            progress={progress}
+            srsMap={srsMap}
+            dataPool={dataPool}
+            initialWrongOnly={initialSourceMode === 'wrong'}
+            onRecordQuizOutcome={onRecordQuizOutcome}
+            onPhaseChange={setSubModePhase}
+          />
         ) : (
           <>
 
@@ -1031,7 +1059,7 @@ export function QuizView({
                 <button
                   type="button"
                   onClick={() => setShowChapterPicker((v) => !v)}
-                  className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-[#E2E8F0] dark:border-slate-700 text-xs font-bold text-[#00897B] dark:text-[#00BFA6] inline-flex items-center gap-1 shrink-0"
+                  className="min-h-[44px] px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-[#E2E8F0] dark:border-slate-700 text-xs font-bold text-[#00897B] dark:text-[#00BFA6] inline-flex items-center gap-1 shrink-0"
                 >
                   <span>
                     {showChapterPicker ? 'Tutup' : 'Pilih Manual'}
@@ -1066,7 +1094,7 @@ export function QuizView({
                       <button
                         type="button"
                         onClick={() => setSelectedChapters(allIds)}
-                        className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                        className={`min-h-[44px] px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-all ${
                           isAll
                             ? 'bg-[#E6F9F6] dark:bg-teal-950/60 border-[#00A896] text-[#00897B] dark:text-[#00BFA6]'
                             : 'bg-slate-50 dark:bg-slate-900/50 border-[#E2E8F0] dark:border-slate-700 text-slate-600 dark:text-slate-300'
@@ -1077,7 +1105,7 @@ export function QuizView({
                       <button
                         type="button"
                         onClick={() => setSelectedChapters(minna1Ids)}
-                        className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                        className={`min-h-[44px] px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-all ${
                           isMinna1
                             ? 'bg-[#E6F9F6] dark:bg-teal-950/60 border-[#00A896] text-[#00897B] dark:text-[#00BFA6]'
                             : 'bg-slate-50 dark:bg-slate-900/50 border-[#E2E8F0] dark:border-slate-700 text-slate-600 dark:text-slate-300'
@@ -1088,7 +1116,7 @@ export function QuizView({
                       <button
                         type="button"
                         onClick={() => setSelectedChapters(minna2Ids)}
-                        className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                        className={`min-h-[44px] px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-all ${
                           isMinna2
                             ? 'bg-[#E6F9F6] dark:bg-teal-950/60 border-[#00A896] text-[#00897B] dark:text-[#00BFA6]'
                             : 'bg-slate-50 dark:bg-slate-900/50 border-[#E2E8F0] dark:border-slate-700 text-slate-600 dark:text-slate-300'
@@ -1102,7 +1130,7 @@ export function QuizView({
                           setSelectedChapters([]);
                           setShowChapterPicker(true);
                         }}
-                        className={`min-h-[40px] px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                        className={`min-h-[44px] px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-all ${
                           selectedChapters.length === 0
                             ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700 text-rose-600 dark:text-rose-300'
                             : 'bg-slate-50 dark:bg-slate-900/50 border-[#E2E8F0] dark:border-slate-700 text-slate-600 dark:text-slate-300'
@@ -1130,7 +1158,7 @@ export function QuizView({
                         key={ch.chapter}
                         type="button"
                         onClick={() => toggleChapter(ch.chapter)}
-                        className={`min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                        className={`min-h-[44px] px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
                           active
                             ? 'bg-[#E6F9F6] dark:bg-teal-950/60 border-[#00A896] text-[#00897B] dark:text-[#00BFA6]'
                             : 'bg-slate-50 dark:bg-slate-900/50 border-[#E2E8F0] dark:border-slate-700 text-slate-600 dark:text-slate-300'

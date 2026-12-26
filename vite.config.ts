@@ -29,8 +29,14 @@ export default defineConfig(({ command }) => {
             if (normalized.endsWith("/src/data/kanji.json")) {
               return "data-kanji";
             }
+            if (normalized.endsWith("/src/data/kanjiStrokes.json")) {
+              return "data-kanji-strokes";
+            }
             if (normalized.endsWith("/src/data/bunpo.json")) {
               return "data-bunpo";
+            }
+            if (normalized.endsWith("/src/data/bunpoQuiz.json")) {
+              return "data-bunpo-quiz";
             }
             if (normalized.endsWith("/src/data/sessions.json")) {
               return "data-sessions";
@@ -48,18 +54,6 @@ export default defineConfig(({ command }) => {
       tailwindcss(),
       VitePWA({
         registerType: "prompt",
-        includeAssets: [
-          "sena-logo.jpg",
-          "apple-touch-icon.png",
-          "pwa-192x192.png",
-          "pwa-512x512.png",
-          "mascot/sena-semangat.jpg",
-          "mascot/sena-kagum.jpg",
-          "mascot/sena-sedih.jpg",
-          "mascot/sena-marah.jpg",
-          "mascot/sena-bingung.jpg",
-          "mascot/sena-tersipu.jpg",
-        ],
         manifest: {
           id: base,
           name: "セナ先生 (Sena Sensei)",

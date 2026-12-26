@@ -146,7 +146,7 @@ export function SpeakButton({
               type="button"
               onClick={dismissTip}
               aria-label="Tutup info suara"
-              className="w-6 h-6 -m-1 rounded-lg text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-slate-700 flex items-center justify-center shrink-0"
+              className="min-w-[44px] min-h-[44px] -m-2.5 rounded-xl text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-slate-700 flex items-center justify-center shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>

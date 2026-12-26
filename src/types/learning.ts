@@ -200,7 +200,8 @@ export type QuizMode =
   | 'particle'
   | 'sentence_order'
   | 'conjugation'
-  | 'numbers';
+  | 'numbers'
+  | 'kanji_writing';
 
 export type TypingVocabFilter = 'all' | 'main' | 'reference';
 
